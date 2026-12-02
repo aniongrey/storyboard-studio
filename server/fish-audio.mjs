@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import https from 'node:https';
 import http from 'node:http';
 import proxyAgent from 'https-proxy-agent';
+import { DOUBAO_RESOURCES } from './doubao-audio.mjs';
 
 const { HttpsProxyAgent } = proxyAgent;
 
@@ -177,7 +178,7 @@ export function requestTts({ text, referenceId, format = 'mp3', apiKey, env = pr
   });
 }
 
-export function createFishAudioService({ dataDir, env = process.env, timeoutMs = 120000 } = {}) {
+export function createFishAudioService({ dataDir, env = process.env, timeoutMs = 120000, requestImpl = requestTts } = {}) {
   const settingsDir = resolve(dataDir, 'settings');
   const settingsFile = join(settingsDir, 'fish-audio.json');
   const keyFile = join(settingsDir, 'fish-audio.dpapi');
@@ -189,7 +190,7 @@ export function createFishAudioService({ dataDir, env = process.env, timeoutMs =
     return {
       voices: typeof saved.voices === 'object' && saved.voices ? saved.voices : {},
       // 全局音色库：角色资产通过 voicePresetId 关联到这里的一条记录。
-      voicePresets: Array.isArray(saved.voicePresets) ? saved.voicePresets.filter(p => p && typeof p.id === 'string' && typeof p.voiceId === 'string') : [],
+      voicePresets: Array.isArray(saved.voicePresets) ? saved.voicePresets.filter(p => p && typeof p.id === 'string' && typeof p.voiceId === 'string').map(p => ({ ...p, provider: p.provider || 'fish' })) : [],
       // API Key 直接存在配置文件里（明文），优先级低于环境变量、高于 DPAPI。
       apiKey: typeof saved.apiKey === 'string' ? saved.apiKey : '',
       proxy: typeof saved.proxy === 'string' ? saved.proxy : '',
@@ -220,7 +221,7 @@ export function createFishAudioService({ dataDir, env = process.env, timeoutMs =
     return { ...safe, configured: hasKey(), hasApiKey: Boolean(apiKey), proxy: current.proxy || proxyUrlFor(env), model: FISH_AUDIO_MODEL };
   };
 
-  // 角色资产只存 voicePresetId；真正发给 Fish Audio 的 voiceId 由全局音色库解析。
+  // 角色资产只存 voicePresetId；供应商与 voiceId 由全局音色库解析。
   const resolveVoiceId = (voicePresetId) => {
     const preset = readSettings().voicePresets.find(item => item.id === voicePresetId);
     return preset?.voiceId || '';
@@ -229,16 +230,21 @@ export function createFishAudioService({ dataDir, env = process.env, timeoutMs =
   const normalizePresets = list => {
     if (!Array.isArray(list)) throw fail('音色库必须是数组。');
     const seen = new Set();
+    const currentPresets = readSettings().voicePresets;
     return list.map(item => {
       const id = String(item?.id || '').trim();
       const name = String(item?.name || '').trim();
       const voiceId = String(item?.voiceId || '').trim();
+      const provider = item?.provider || currentPresets.find(preset => preset.id === id)?.provider || 'fish';
       if (!id || !name || !voiceId) throw fail('每条音色都需要 id、名称和音色 ID。');
       if (!/^[a-zA-Z0-9_-]{2,64}$/.test(id)) throw fail(`音色 id 不合法：${id}`);
-      if (!/^[a-zA-Z0-9_-]{8,64}$/.test(voiceId)) throw fail(`音色 ID 不合法：${voiceId}`);
+      if (!['fish', 'minimax', 'doubao'].includes(provider)) throw fail('未知的语音供应商。');
+      if (provider === 'fish' ? !/^[a-zA-Z0-9_-]{8,64}$/.test(voiceId) : voiceId.length > 256 || /[\u0000-\u001f\u007f]/.test(voiceId)) throw fail('音色 ID 不合法。');
+      const resourceId = item.resourceId || currentPresets.find(preset => preset.id === id)?.resourceId || 'seed-icl-2.0';
+      if (provider === 'doubao' && (!/^[A-Za-z][A-Za-z0-9_-]{7,255}$/.test(voiceId) || !DOUBAO_RESOURCES.includes(resourceId))) throw fail('豆包音色 ID 或音色类型不合法。');
       if (seen.has(id)) throw fail(`音色 id 重复：${id}`);
       seen.add(id);
-      return { id, name, voiceId, note: String(item?.note || '') };
+      return { id, name, voiceId, provider, note: String(item?.note || ''), ...(provider === 'doubao' ? { resourceId } : {}) };
     });
   };
 
@@ -277,7 +283,7 @@ export function createFishAudioService({ dataDir, env = process.env, timeoutMs =
   // 单句/单说话人合成：返回音频 Buffer。
   const synthesize = async ({ text, referenceId, format }) => {
     const key = authKey();
-    return requestTts({ text, referenceId, format: format || readSettings().format || 'mp3', apiKey: key, env, timeoutMs });
+    return requestImpl({ text, referenceId, format: format || readSettings().format || 'mp3', apiKey: key, env, timeoutMs });
   };
 
   return { publicState, save, synthesize, authKey, hasKey, resolveVoiceId, paths: { settingsFile, keyFile } };

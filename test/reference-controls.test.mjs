@@ -3,14 +3,29 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { parseMarkdown } from '../server/importer.mjs';
-import { referenceGroups, automaticReferences, automaticBindings } from '../public/video-editor.mjs';
-import { storyboardFinalPrompt, composeStoryboardPrompt, formatStoryboardFinalPrompt } from '../public/storyboard.mjs';
+import { activeAssets, referenceGroups, automaticReferences, automaticBindings } from '../public/video-editor.mjs';
+import { storyboardFinalPrompt, composeStoryboardPrompt, formatStoryboardFinalPrompt, storyboardSegmentIndex } from '../public/storyboard.mjs';
 import { planVideoOutput } from '../public/video-resolution.mjs';
 
 const app = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
 const render = app.slice(app.indexOf('function renderReferenceControls('), app.indexOf('// 首尾帧档的槽位界面'));
 const node = (tag, attrs = {}, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean), append(...items) { this.children.push(...items.flat()); } });
 const walk = tree => typeof tree === 'object' ? [tree, ...tree.children.flatMap(walk)] : [];
+
+test('archived assets are hidden from active lists and pickers while saved references still resolve', () => {
+  const archived = { id: 'old', type: 'prop', name: '旧布偶', data: { archived: true },
+    media: [{ id: 'old-image', kind: 'image' }], adoptedMediaIds: { image: 'old-image' } };
+  const current = { id: 'new', type: 'prop', name: '布偶组合', data: {}, media: [] };
+  const shot = { id: 'shot', type: 'shot', data: { propIds: [archived.id] } };
+  const project = { assets: [archived, current], shots: [shot] };
+  const context = { state: { project }, activeAssets };
+  runInNewContext(app.slice(app.indexOf('function entities('), app.indexOf('function readConfig(')), context);
+  assert.deepEqual([...context.entities({ activeOnly: true })], [current, shot]);
+  assert.equal(context.count('prop'), 1);
+  assert.equal(context.entities()[0], archived);
+  assert.deepEqual(referenceGroups(project, current).map(group => group.id), [current.id]);
+  assert.deepEqual(automaticReferences(project, shot), ['old-image']);
+});
 
 test('editing audio bindings in advanced JSON refreshes selected references and prompt immediately', () => {
   const status={classList:{remove(){},add(){}}},calls=[];
@@ -67,6 +82,24 @@ test('storyboard page binding pins its own grid and matches automatic speaker or
  assert.equal(context.videoConfig.referenceBindings.find(b=>b.nodeId==='142').mediaId,'manual-image');
 });
 
+test('merged board page keeps all four saved grids available in their reference order', () => {
+  const shotSegments = [['s1'], ['s2'], ['s3'], ['s4']];
+  const media = shotSegments.map((shotIds, index) => ({
+    id: `grid-${index}`, kind: 'image', metadata: { storyboardSegment: { index, shotIds } },
+  }));
+  const board = { id: 'board', type: 'storyboard', data: { shotIds: shotSegments.flat(), shotSegments },
+    media: media.toReversed(), adoptedMediaIds: { image: media[0].id } };
+  const project = { assets: [], shots: [] };
+  const context = { state: { project }, videoConfig: {}, generationKind: 'video', selectedId: board.id, selected: () => board,
+    referenceIds: new Set(automaticReferences(project, board)), isFrameMode: () => false,
+    adoptedId: (entity, kind) => entity.adoptedMediaIds[kind], referenceGroups, storyboardSegmentIndex, automaticReferences, automaticBindings };
+  runInNewContext(app.slice(app.indexOf('function allReferenceMedia('), app.indexOf('function switchEditorTab(')) +
+    app.slice(app.indexOf('function autoBindReferences('), app.indexOf('function referenceTag(')), context);
+  context.autoBindReferences();
+  assert.deepEqual(Array.from(context.orderedVideoReferences(), item => item.id), media.map(item => item.id));
+  assert.deepEqual(Array.from(context.videoConfig.referenceBindings, item => item.nodeId), ['141', '142', '143', '161']);
+});
+
 test('shot and storyboard video editors check adopted character images once, including silent characters',()=>{
  const characters=['甲','乙','无关'].map((name,i)=>({id:`c${i}`,type:'character',name,data:{},media:[{id:`i${i}`,kind:'image'},{id:`candidate${i}`,kind:'image'}],adoptedMediaIds:{image:`i${i}`}}));
  const shot={id:'shot',type:'shot',currentVersion:'v1',data:{characterIds:['c0','c1'],dialogue:'甲：你好。'},media:[{id:'frame',kind:'image'}],adoptedMediaIds:{image:'frame'}};
@@ -75,7 +108,7 @@ test('shot and storyboard video editors check adopted character images once, inc
  const source=app.slice(app.indexOf('function allReferenceMedia('),app.indexOf('function switchEditorTab('))+
    app.slice(app.indexOf('function autoBindReferences('),app.indexOf('function frameReferenceIds('))+
    app.slice(app.indexOf('function initializeVideoEditor('),app.indexOf('function refreshVideoPrompt('))+
-   app.slice(app.indexOf('function initializeStoryboardGeneration('),app.indexOf('function boardPromptData('))+render;
+   app.slice(app.indexOf('function storyboardGenerationKey('),app.indexOf('function boardPromptData('))+render;
  for(const entity of [shot,board]){
    const context={state:{project},selectedId:entity.id,selected:()=>entity,generationKind:'video',videoConfig:{mode:'reference'},videoEditorKey:null,
      currentVersion:e=>e.currentVersion,referenceIds:new Set(),referenceGroups,automaticReferences,automaticBindings,isFrameMode:()=>false,
@@ -159,7 +192,7 @@ test('video button permits prompt-only drafts, saves before submitting, and stop
   const board={id:'board',type:'storyboard',name:'组',code:'SB-1',data:{shotIds:['shot'],imageRequirements:'',videoRequirements:'',finalPrompt:'旧文本'}};
   const draft={name:board.name,code:board.code,data:{...board.data,finalPrompt:'新文本'}};
   const drafts=new Map([[board.id,draft]]), calls=[], controls={'#submit-video':{},'#video-unsaved-hint':{}};
-  const context={drafts,dirty:true,busy:false,promptLoading:false,preview:null,finalPrompt:'新文本',previewEpoch:1,selectedId:board.id,
+  const context={drafts,dirty:true,busy:false,promptLoading:false,editorTab:'video',generationKind:'video',preview:null,finalPrompt:'新文本',previewEpoch:1,selectedId:board.id,
     selected:()=>board,$:id=>controls[id],state:{project:{id:'project'}},crypto:{randomUUID:()=> 'operation'},
     async saveEntity(){calls.push('save');board.data={...draft.data};drafts.clear();context.dirty=false;return true;},
     refreshVideoPrompt(){},requestConfigFromEditor:()=>({}),orderedVideoReferences:()=>[],perform:action=>action(),
@@ -186,6 +219,11 @@ test('video button permits prompt-only drafts, saves before submitting, and stop
   context.saveEntity=async()=>{calls.push('failed save');return null;};
   await context.submitVideo();
   assert.deepEqual(calls,['failed save']);
+  for(const change of [()=>{context.dirty=true;},()=>{context.state.project={id:'other-project'};},()=>{context.selected=()=>({id:'other-board'});},()=>{context.editorTab='edit';},()=>{context.generationKind='image';}]){
+    calls.length=0;context.state.project={id:'project'};context.selected=()=>board;context.editorTab='video';context.generationKind='video';context.dirty=true;drafts.set(board.id,draft);
+    context.saveEntity=async()=>{calls.push('save');context.dirty=false;change();return true;};
+    await context.submitVideo();assert.deepEqual(calls,['save']);
+  }
 });
 
 test('frontend defaults to standard 24G and migrates old 48G defaults once while preserving later choices', () => {
@@ -201,6 +239,19 @@ test('frontend defaults to standard 24G and migrates old 48G defaults once while
       assert.equal(context.readConfig().instanceType,instanceType);
     }
   }
+});
+
+test('saved frame configs migrate the provider duration and zip nodes without changing their values', () => {
+  const defaults=app.slice(app.indexOf('const defaultInstanceType'),app.indexOf('const videoProfileLabels'));
+  const saved={mode:'frames',duration:'7',nodeInfoList:[{nodeId:'135',fieldName:'value',fieldValue:'7'},{nodeId:'174',fieldName:'value',fieldValue:'false'},{nodeId:'137',fieldName:'image',fieldValue:'keep.png'}]};
+  const values=new Map([['studio.videoConfig',JSON.stringify(saved)]]);
+  const context={structuredClone,planVideoOutput,localStorage:{getItem:key=>values.get(key)||null,setItem:(key,value)=>values.set(key,value)}};
+  runInNewContext(defaults+app.slice(app.indexOf('function readConfig('),app.indexOf('function isFrameMode(')),context);
+  const config=context.readConfig();
+  assert.deepEqual(JSON.parse(JSON.stringify(config.nodeInfoList)),[{nodeId:'200',fieldName:'value',fieldValue:'7'},{nodeId:'183',fieldName:'value',fieldValue:'false'},{nodeId:'137',fieldName:'image',fieldValue:'keep.png'}]);
+  assert.equal(config.duration,'7');
+  assert.equal(JSON.stringify(context.readConfig()),JSON.stringify(config));
+  assert.deepEqual(JSON.parse(values.get('studio.videoConfig')).nodeInfoList,JSON.parse(JSON.stringify(config.nodeInfoList)));
 });
 
 test('switching video profiles preserves a manually selected instance and falls back to standard 24G only when unset', () => {

@@ -65,7 +65,7 @@ export function storyboardVideoConfig(project, board, template = {}) {
 }
 
 // 远端明确拒绝并发（HTTP 200 但 code 421）或本机锁已满：都没创建远端任务，可以等下一轮重试。
-const isConcurrencyRejection = reason => ['ACTIVE_VIDEO_TASK', 'PROVIDER_CONCURRENCY_REJECTED'].includes(reason?.code) || /421|并发|concurren/i.test(String(reason?.message || ''));
+const isConcurrencyRejection = reason => ['ACTIVE_VIDEO_TASK', 'PROVIDER_CONCURRENCY_REJECTED', 'RUNNINGHUB_KEY_DISABLED'].includes(reason?.code) || /421|并发|concurren/i.test(String(reason?.message || ''));
 const isUnknownSubmission = reason => /提交结果不明|submission_unknown/.test(String(reason?.message || ''));
 
 export class AutoQueue {
@@ -81,9 +81,9 @@ export class AutoQueue {
     if (entityIds.length > 200) throw fail('一次最多排队 200 个镜头或故事板。');
     // 先确认密钥可用：不然整条队列会逐个撞上同一个错误，白白刷出一堆失败任务。
     let key = '';
-    try { key = await this.generation.getRunningHubKey(); }
+    try { key = (await this.generation.runningHubKeys()).some(entry => entry.enabled); }
     catch (reason) { throw fail(`本机 RunningHub 密钥读不出来（${reason.message}）；请在“接口与工作流设置”里重新保存一次 Key 再排队。`, 409); }
-    if (!key) throw fail('尚未配置 RunningHub API Key；视频只能直连本机后端提交，请先在“接口与工作流设置”里保存 Key。', 409);
+    if (!key) throw fail('尚未配置或启用 RunningHub API Key；视频只能直连本机后端提交，请先在“接口与工作流设置”里保存并启用 Key。', 409);
     const items = [], skipped = [], seen = new Set();
     for (const id of entityIds) {
       if (seen.has(id)) continue;
@@ -173,9 +173,9 @@ export class AutoQueue {
       let job; try { job = this.store.getJob(item.jobId); } catch { continue; }
       if (READY_JOB_STATES.includes(job.status)) { Object.assign(item, { status: 'ready', error: null, finishedAt: now() }); continue; }
       // 被并发拒绝：远端没有创建任务，放回队列等下一轮，不算失败。
-      if (job.manualResolution === 'provider_concurrency_rejected') {
+      if (job.manualResolution === 'provider_concurrency_rejected' || job.errorCode === 'RUNNINGHUB_KEY_DISABLED') {
         item.attempts = (item.attempts || 0) + 1;
-        Object.assign(item, { status: 'pending', jobId: null, error: null, finishedAt: null, note: `并发已满，稍后自动重试（第 ${item.attempts} 次尝试）` });
+        Object.assign(item, { status: 'pending', jobId: null, error: null, finishedAt: null, note: job.errorCode === 'RUNNINGHUB_KEY_DISABLED' ? '原 Key 已停用，等待重新分配。' : `并发已满，稍后自动重试（第 ${item.attempts} 次尝试）` });
         backoff = true;
         continue;
       }
@@ -194,7 +194,7 @@ export class AutoQueue {
     }
     // 2. 提交新任务，直到达到并发上限
     let inflight = items.filter(item => ACTIVE_ITEM_STATES.includes(item.status)).length;
-    const limit = this._limit(run);
+    const limit = (await this.generation.runningHubKeys()).some(entry => entry.enabled) ? this._limit(run) : 0;
     let pausing = false;
     for (const item of items) {
       if (backoff) break; // 刚被并发拒绝：等退避时间到了再提交，本轮不再试
@@ -205,7 +205,7 @@ export class AutoQueue {
       else if (outcome === 'paused') { pausing = true; break; }
     }
     // 3. 落盘：进度、退避或结束
-    const patch = { items, updatedAt: now() };
+    const patch = { items, updatedAt: now(), note: limit ? null : '全部 RunningHub Key 已停用，等待启用后继续提交。' };
     if (backoff) patch.waitUntil = new Date(Date.now() + this.backoffMs).toISOString();
     else patch.waitUntil = null;
     if (pausing) return; // pause() 已经写过状态，避免用旧 items 覆盖
@@ -245,6 +245,7 @@ export class AutoQueue {
       }
       preview = await this.generation.prepare(input);
     } catch (reason) {
+      if (reason.code === 'RUNNINGHUB_KEY_DISABLED') { Object.assign(item, { status: 'pending', note: reason.message }); return 'busy'; }
       Object.assign(item, { status: 'failed', error: reason.message, finishedAt: now() });
       return 'failed';
     }

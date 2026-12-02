@@ -1,16 +1,21 @@
-import { storyboardShots, storyboardAssets, storyboardSpeakingCharacters, storyboardAudio } from './storyboard.mjs';
+import { storyboardShots, storyboardAssets, storyboardSpeakingCharacters, storyboardAudio, storyboardSegmentIndex } from './storyboard.mjs';
 const adopted=(e,k)=>(e.media||[]).find(m=>m.id===(e.adoptedMediaIds?.[k]||(e.media||[]).find(x=>x.id===e.adoptedMediaId&&x.kind===k)?.id)&&m.kind===k);
+export function activeAssets(project) {
+  return (project?.assets || []).filter(asset => asset.data?.archived !== true);
+}
 export function referenceGroups(project,entity){
  const linked=new Set([...(entity.data?.characterIds||[]),...(entity.data?.locationIds||[]),...(entity.data?.propIds||[])]);
- const owners=entity.type==='storyboard'?[entity,...storyboardShots(project,entity),...storyboardAssets(project,entity)]:entity.type==='shot'?[entity,...project.assets.filter(e=>linked.has(e.id))]:[entity,...project.assets.filter(e=>e.id!==entity.id)];
+ const owners=entity.type==='storyboard'?[entity,...storyboardShots(project,entity),...storyboardAssets(project,entity)]:entity.type==='shot'?[entity,...project.assets.filter(e=>linked.has(e.id))]:[entity,...activeAssets(project).filter(e=>e.id!==entity.id)];
  return owners.map(e=>({id:e.id,name:e.name,type:e.type,description:e.data?.description||e.data?.visualPrompt||'',media:(e.media||[]).filter(m=>['image','video','audio'].includes(m.kind)).map(m=>({...m,entityName:e.name,entityId:e.id,entityType:e.type,adopted:adopted(e,m.kind)?.id===m.id}))}));
 }
 export function automaticReferences(project,entity,kind='video'){
  if(entity.type==='storyboard'){
    const speakers=storyboardSpeakingCharacters(project,entity).filter(asset=>adopted(asset,'audio'));
    const audio=storyboardAudio(entity);
+   const grids=entity.data.shotSegments?.slice(1).map((_,index)=>entity.media.findLast(media=>storyboardSegmentIndex(entity,media)===index+1))||[];
+   const actors=entity.data.shotSegments?[]:storyboardAssets(project,entity).filter(asset=>asset.type==='character').map(asset=>adopted(asset,'image'));
    const media=kind==='video'
-     ?[adopted(entity,'image'),...storyboardAssets(project,entity).filter(asset=>asset.type==='character').map(asset=>adopted(asset,'image')),...(audio?[audio]:speakers.map(asset=>adopted(asset,'audio')))]
+     ?[adopted(entity,'image'),...grids,...actors,...(audio?[audio]:speakers.map(asset=>adopted(asset,'audio')))]
      :[...storyboardShots(project,entity),...storyboardAssets(project,entity)].map(owner=>adopted(owner,'image'));
    return media.filter(Boolean).map(m=>m.id);
  }

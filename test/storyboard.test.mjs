@@ -230,14 +230,82 @@ test('legacy four-speaker groups remain readable but video preparation blocks ov
   } finally {await f.cleanup();}
 });
 
-test('video preparation cannot omit an adopted voice belonging to a speaking character', async () => {
+test('speaking storyboards require adopted voices unless this request explicitly disables audio', async () => {
   const f=await fixture();
   try {
     const image=await boardImage(f);
     const character=f.project.assets.find(a=>a.type==='character' && f.project.shots.slice(0,4).some(s=>(s.data.dialogue||'').includes(a.name+'：')));
     const voice=await media(f,character,'audio');f.store.adopt(f.project.id,character.id,voice.id);
-    const preview=await f.service.prepare({projectId:f.project.id,entityId:f.board.id,kind:'video',referenceMediaIds:[image.id],videoConfig:configFor(image)});
-    assert.ok(preview.blockers.some(message=>message.includes(character.name)&&message.includes('音色未引用')));
+    const input={projectId:f.project.id,entityId:f.board.id,kind:'video',referenceMediaIds:[image.id],videoConfig:configFor(image)};
+    for (const config of [input.videoConfig,{...input.videoConfig,includeAudio:true}]) {
+      const preview=await f.service.prepare({...input,videoConfig:config});
+      assert.ok(preview.blockers.some(message=>message.includes(character.name)&&message.includes('音色未引用')));
+    }
+    assert.equal(f.calls.length,0);
+    const preview=await f.service.prepare({...input,videoConfig:{...input.videoConfig,includeAudio:false}});
+    assert.deepEqual(preview.blockers,[]);
+    assert.equal(preview.config.includeAudio,false);
+    assert.deepEqual(preview.references.map(ref=>ref.kind),['image']);
+    const job=await f.service.submit({previewId:preview.id,operationId:'explicit-no-audio-dialogue'});
+    assert.equal(job.status,'running');
+    const request=f.calls.find(call=>call.url.includes('/run/')).body;
+    assert.equal(Object.hasOwn(request,'includeAudio'),false);
+    assert.deepEqual(request.nodeInfoList.filter(node=>node.fieldName==='audio').map(node=>node.fieldValue),['None','None','None']);
+    assert.equal(f.store.getEntity(f.project.id,character.id).adoptedMediaIds.audio,voice.id);
+  } finally {await f.cleanup();}
+});
+
+test('disabled audio rejects audio references, bindings and nonempty raw slots before any upload', async () => {
+  const f=await fixture();
+  try {
+    const image=await boardImage(f),character=f.project.assets.find(a=>a.type==='character');
+    const voice=await media(f,character,'audio');
+    const config={...configFor(image),includeAudio:false};
+    const binding={nodeId:'144',fieldName:'audio',mediaId:voice.id};
+    const input={projectId:f.project.id,entityId:f.board.id,kind:'video',referenceMediaIds:[image.id],videoConfig:config};
+    const requests=[
+      {...input,referenceMediaIds:[image.id,voice.id]},
+      {...input,videoConfig:{...config,referenceBindings:[...config.referenceBindings,binding]}},
+      {...input,referenceMediaIds:[image.id,voice.id],videoConfig:{...config,referenceBindings:[...config.referenceBindings,binding]}},
+      ...['144','160','189'].map(nodeId=>({...input,videoConfig:{...config,nodeInfoList:config.nodeInfoList.map(node=>node.nodeId===nodeId?{...node,fieldValue:'openapi/old-voice.wav'}:node)}})),
+    ];
+    for (const request of requests) {
+      const preview=await f.service.prepare(request);
+      assert.ok(preview.blockers.some(message=>message.includes('关闭音频输入')));
+      await assert.rejects(f.service.submit({previewId:preview.id,operationId:'disabled-audio-conflict'}),/关闭音频输入/);
+    }
+    assert.equal(f.calls.length,0);
+  } finally {await f.cleanup();}
+});
+
+test('explicitly disabled audio leaves an adopted complete track saved while submitting no audio', async () => {
+  const f=await fixture();
+  try {
+    let board=f.store.getEntity(f.project.id,f.board.id);
+    board=f.store.updateEntity(f.project.id,board.id,{baseVersion:board.currentVersion,data:{finalPrompt:'One continuous take. A slime softly says <d>[Chinese] 嘤嘤嘤</d>'}});
+    const image=await boardImage(f),audio=await media(f,board,'audio');
+    f.store.adopt(f.project.id,board.id,audio.id);
+    const input={projectId:f.project.id,entityId:board.id,kind:'video',referenceMediaIds:[image.id],videoConfig:configFor(image)};
+    const required=await f.service.prepare(input);
+    assert.ok(required.blockers.some(message=>message.includes('唯一音频')));
+    const preview=await f.service.prepare({...input,videoConfig:{...input.videoConfig,includeAudio:false}});
+    assert.deepEqual(preview.blockers,[]);
+    assert.deepEqual(preview.references.map(ref=>ref.mediaId),[image.id]);
+    const job=await f.service.submit({previewId:preview.id,operationId:'disabled-adopted-full-track'});
+    assert.equal(job.status,'running');
+    assert.deepEqual(job.snapshot.request.nodeInfoList.filter(node=>node.fieldName==='audio').map(node=>node.fieldValue),['None','None','None']);
+    assert.equal(f.store.getEntity(f.project.id,board.id).adoptedMediaIds.audio,audio.id);
+  } finally {await f.cleanup();}
+});
+
+test('includeAudio accepts only booleans when supplied', async () => {
+  const f=await fixture();
+  try {
+    const image=await boardImage(f);
+    for (const includeAudio of [null,'false',0,undefined]) {
+      const preview=await f.service.prepare({projectId:f.project.id,entityId:f.board.id,kind:'video',referenceMediaIds:[image.id],videoConfig:{...configFor(image),includeAudio}});
+      assert.ok(preview.blockers.some(message=>message.includes('includeAudio 必须是布尔值')));
+    }
     assert.equal(f.calls.length,0);
   } finally {await f.cleanup();}
 });

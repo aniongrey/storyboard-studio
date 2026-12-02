@@ -8,6 +8,56 @@ import { mediaUploadProblem } from '../public/media-limits.mjs';
 
 const run = promisify(execFile);
 
+async function resizeImageThumbnail(file) {
+  const { stdout } = await run('ffmpeg', [
+    '-nostdin', '-v', 'error', '-threads', '1', '-i', file, '-filter_threads', '1',
+    '-vf', "scale='min(480,iw)':'min(480,ih)':force_original_aspect_ratio=decrease",
+    '-frames:v', '1', '-c:v', 'libwebp', '-quality', '78', '-f', 'webp', 'pipe:1',
+  ], { encoding: 'buffer', timeout: 10000, maxBuffer: 256 * 1024, windowsHide: true, env: childEnvironment() });
+  return stdout.length ? stdout : null;
+}
+
+export function createImageThumbnails(resize = resizeImageThumbnail) {
+  const cache = new Map(), pending = new Map(), waiting = [];
+  let active = 0;
+  async function convert(file, clients) {
+    if (active < 2) active++;
+    else await new Promise(resolve => waiting.push(resolve));
+    try { return clients.some(isConnected => isConnected()) ? await resize(file) : null; }
+    catch { return null; }
+    finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
+  }
+  return function thumbnail(file, version, isConnected = () => true) {
+    const key = JSON.stringify([file, version]);
+    const cached = cache.get(key);
+    if (cached) {
+      cache.delete(key);
+      cache.set(key, cached);
+      return cached;
+    }
+    const current = pending.get(key);
+    if (current) {
+      current.clients.push(isConnected);
+      return current.result;
+    }
+    const clients = [isConnected];
+    const result = convert(file, clients).then(image => {
+      pending.delete(key);
+      if (image) {
+        if (cache.size >= 96) cache.delete(cache.keys().next().value);
+        cache.set(key, image);
+      }
+      return image;
+    });
+    pending.set(key, { clients, result });
+    return result;
+  };
+}
+
 export function revealMediaFile(file, spawnImpl = spawn) {
   return new Promise((resolve, reject) => {
     const child = spawnImpl('explorer.exe', [`/select,${file}`], { shell: false, windowsHide: true, stdio: 'ignore', env: childEnvironment() });

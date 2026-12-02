@@ -1,0 +1,4 @@
+interface:
+  display_name: "情绪驱动创意孵化与剧本导演"
+  short_description: "从六维联想到三个创意，选中后先试写开场，再设计双情绪线与竖屏分镜"
+  default_prompt: "使用 $story-idea-workflow，以《小红帽×大灰狼》荒诞喜剧开始，只给三个创意候选，等待我选择。"

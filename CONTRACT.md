@@ -49,6 +49,7 @@ GET/PUT `/api/projects/:id/source-annotations?episodeNumber=`、GET/POST `/api/p
 PUT source-annotations 继续传 `{episodeNumber,baseVersion,videoPath,marks}`。每个 mark 为一个镜头，保留 `time/camera/content/shotCode?`，可选 `title`（≤300字）及 `comparisons`（≤500条）：`{time:'1.8',sourceMediaId?,generatedMediaId?,sourceVideoPath?,status?,note?}`。comparison.time 为非负秒数字符串，与 mark.time 的逗号时间点对应；不自动拆镜或删除未匹配旧时间点。状态为 `unreviewed/pass/note/needs_review`，未检查保留 unreviewed。新增图片引用须为本作品本集镜头或故事板的图片；历史原引用可保留，归集改变后网页提示不可用和复核。登记前先读当前 baseVersion，保留全部镜头与图片对记录，409 时保留输入。
 GET `/api/projects/:id/source-frame?episodeNumber=N&time=1.8&version=当前currentVersion` → 原视频时间点 PNG，仅使用该集已保存的本机视频路径，0–86400 秒；版本不符409，路径/文件/抽帧错误明确报错，不写文件或创建生成任务。已登记原帧可用 sourceMediaId 显式配对；生成图登记和采用沿用现有流程，不以最新媒体推断时间点。
 POST `/api/projects/:id/storyboards/:boardId/cut-audio` `{before,after,range?,adopt?}` → `{media,plan,entity}`（按本组打标时间点前后留白、帧对齐切出唯一音频并登记为组媒体）。
+POST `/api/projects/:id/storyboards/:boardId/compose-image` `{baseVersion}` → `{media}`（201）。按已保存顺序合成组内 1–4 张已采用单镜图，未用格位填纯白。结果为故事板候选 PNG，记录 `metadata.storyboardSource` 和 `metadata.imageComposition: '2x2'`。版本或来源改变、有效镜头缺少采用图时返回 409。
 POST `/api/refresh` `{projectId}` 登记完成的 Agent 清单 → `{imported,errors}`。
 POST `/api/previews` `{projectId,entityId,kind,prompt?,referenceMediaIds:[],videoConfig?}` → `{preview}`。
 POST `/api/jobs` `{previewId,operationId,mode?:'desktop'|'codex'}` → `{job}`。
@@ -72,6 +73,8 @@ preview `{id,projectId,entityId,baseVersion,kind,prompt,agentInstructions?,refer
 videoConfig `{workflowId:'2084320751339032577',duration:'10',aspectRatio:'9:16 (Portrait Widescreen)',nodeInfoList:[{nodeId,fieldName,fieldValue}]}`；用户能编辑完整 nodeInfoList，150.value 始终由最终预览 prompt 替换。references 绑定图片槽位必须明确，不能借用样例标识。可将完整配置 JSON 作为高级输入，让用户逐项映射；必需槽位/有效性必须校验。request 预览完整，无认证头。视频 key 从回调取，子进程环境移除所有 API Key。默认配置没有测试样例引用；配置缺失产生 blockers，不虚假提交成功。
 
 videoConfig 还有 `mode:'reference'|'frames'` 与 `instanceType:'default'|'plus'|'ultra'`。两档 workflowId 分别是多参考 `2084320751339032577` 与首尾帧 `2084282198664007682`，**节点号含义不同（`143` 在多参考档是参考图 3，在首尾帧档是尾帧）**，绑定一律按「字段名 + 当前档位」判定，切档必须重置槽位。
+
+`videoConfig.includeAudio` 可选且必须为布尔值；显式 `false` 允许本次不传角色音色或已采用完整轨，但须移除全部音频引用、绑定并将原始音频槽设为 `None`；省略时保留原校验。该标记只保存在预览配置，不发送供应商。
 
 `_api(endpoint,body,{form,method})` 支持 `method:'GET'`。`queueStatus()` 走 `GET openapi/v2/queue/status`，返回 `{apiKeyType,concurrentLimit,runningCount,queuedCount,totalCurrentTasks}`（账号并发上限，文档标注「开发中」，取不到不影响本机并发设置）。远端 HTTP 200 但 `code 421` 映射为 `PROVIDER_CONCURRENCY_REJECTED`。
 

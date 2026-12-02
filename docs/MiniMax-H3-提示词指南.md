@@ -132,9 +132,9 @@ N/A
 
 ## 用于当前故事板工作台
 
-这一节是结合项目实现的对接建议。
+项目的 [Agent 制作默认值](../AGENTS.md#制作默认值) 适用于单镜与多镜故事板。单镜组默认使用全屏分镜图，竖屏图目标为 720×1280。单镜视频默认选择原生 `720p`，9:16 请求 0.9 百万像素。
 
-当前故事板在多参考模式中把已采用的四宫格绑定为参考图 1，并合并关联角色音频。因此，上面的三张图片示例不能原样当作当前组的素材映射使用。使用四宫格时，可自行改写主体定义为：
+多参考故事板把本组采用图绑定到 `<Picture 1>`。用单镜图合成四宫格时，按左上、右上、左下、右下排列。提示词只描述实际镜头及其格位，并明确忽略白色空格。下面是四格都有镜头时的写法。
 
 ```text
 <Picture 1> is a four-panel storyboard. The panels correspond to [Shot 1], [Shot 2], [Shot 3], and [Shot 4] in reading order: top-left, top-right, bottom-left, bottom-right.
@@ -142,7 +142,15 @@ N/A
 <Subject 2> is the man wearing the charcoal overcoat across the panels of <Picture 1>.
 ```
 
-再按照页面的实际音频槽位定义 `<Audio N>`。四个主体无需四张图片；同一图片可以提供多个主体。四宫格应解释为镜头规划参考，不应直接当成视频开场整幅画面。[图片与主体关系依据：多参考指南](https://github.com/MiniMax-AI/MiniMax-H3/blob/main/skills/h3-prompt-writing/references/ref-en.txt)
+同一图片可以定义多个主体。将四宫格描述为镜头规划参考，并按实际格位写出全屏镜头顺序。[多参考指南](https://github.com/MiniMax-AI/MiniMax-H3/blob/main/skills/h3-prompt-writing/references/ref-en.txt)
+
+**Fully copy 是 Agent 制作视频的默认音频模式。** 采用本组完整音轨后，只绑定 `144.audio` / `<Audio 1>`，其余音频槽留空。`summary` 使用 `[reference generation + audio reuse]`，在 `retention_analysis` 写入下面的复用关系。整体声景按原音轨描述，并在 `non_diegetic_music` 明确禁止新增背景音乐。把完整写法保存为可见最终提示词，核对预览和实际请求中的槽位与音轨。
+
+```text
+<Audio 1>: fully_copy - <Audio 1> is reused 1:1 as the target video's complete final audio track.
+```
+
+用户指定只传图片时清空音频槽。首尾帧工作流没有音频槽。只有角色音色参考时，按实际槽位为每个角色标记 `<Audio N>`，并说明仅用于音色。
 
 建议操作顺序：先核对已采用素材与音频槽位，将组合提示词交给 AI 整理为适当模式的官方结构，人工核对说话人后粘贴到最终提示词，再核对实际发送内容。不要仅按角色列表顺序推断音频编号。
 

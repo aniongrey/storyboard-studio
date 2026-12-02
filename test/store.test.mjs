@@ -397,6 +397,24 @@ test('append imports reuse existing assets without altering edits, media, boards
   } finally { f.cleanup(); }
 });
 
+test('asset-only append preserves existing content and creates versioned assets idempotently', () => {
+  const f = fixture();
+  try {
+    const first = f.store.importMarkdown(episode('01-A'), '第一集.md');
+    const appended = f.store.appendMarkdown(first.id, episodeExtra, '场景资产.md', { episodeNumber: 1 });
+    assert.deepEqual(appended.assets.slice(0, first.assets.length), first.assets);
+    assert.deepEqual(appended.shots, first.shots);
+    assert.deepEqual(appended.storyScenes, first.storyScenes);
+    assert.deepEqual(appended.source, first.source);
+    assert.equal(appended.summaryDuration, first.summaryDuration);
+    assert.equal(appended.assets.length, first.assets.length + 3);
+    assert.ok(appended.assets.slice(first.assets.length).every(asset => asset.currentVersion && asset.versions.length === 1));
+    assert.deepEqual(appended.appendedSources[0].shotIds, []);
+    assert.equal(readFileSync(join(f.dataDir, appended.appendedSources[0].file), 'utf8'), episodeExtra);
+    assert.deepEqual(f.store.appendMarkdown(first.id, episodeExtra, '再次导入.md', { episodeNumber: 1 }), appended);
+  } finally { f.cleanup(); }
+});
+
 test('append import rejects invalid inputs, duplicate codes and missing location definitions atomically', () => {
   const f = fixture();
   try {
@@ -407,7 +425,7 @@ test('append import rejects invalid inputs, duplicate codes and missing location
       [secondEpisode.replace('角色2：居民', '角色1：居民'), /资产编号重复/],
       [secondEpisode.replace('镜头 03-E', '镜头 03-F'), /缺少场景 F/],
       [secondEpisode + secondEpisode.slice(secondEpisode.indexOf('#### 镜头 03-E')), /镜头编号重复/],
-      ['# 资产\n### 角色8：路人', /必须包含镜头/],
+      ['# 空文档\n没有资产或镜头', /未识别角色、场景或镜头/],
     ]) {
       assert.throws(() => f.store.appendMarkdown(first.id, input, '第二集.md'), expected);
       assert.deepEqual(f.store.getProject(first.id), before);

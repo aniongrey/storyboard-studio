@@ -7,17 +7,35 @@ export function storyboardSummary(project, board) {
     (shot.data.action || shot.data.composition || '').replace(/\s+/g, ' ').trim().slice(0, 48) || `未命名镜头 ${shot.code || ''}`.trim()).join(' → ');
 }
 
-export function storyboardProblem(project, shotIds, boardId) {
-  if (!Array.isArray(shotIds) || shotIds.length < 1 || shotIds.length > 6 || new Set(shotIds).size !== shotIds.length) return '请选择1至6个不同的连续镜头。';
+export function storyboardProblem(project, shotIds, boardId, { shotSegments, excludedShotIds } = {}) {
+  const existing = (project.storyboards || []).find(board => board.id === boardId);
+  const segments = shotSegments ?? existing?.data.shotSegments;
+  const exclusions = excludedShotIds ?? existing?.data.excludedShotIds ?? [];
+  if (!Array.isArray(shotIds) || shotIds.length < 1 || (!segments && shotIds.length > 6) || new Set(shotIds).size !== shotIds.length) return '请选择1至6个不同的连续镜头。';
+  if (segments && (!Array.isArray(segments) || segments.length < 2 || segments.length > 4
+    || segments.some(ids => !Array.isArray(ids) || ids.length < 1 || ids.length > 4)
+    || JSON.stringify(segments.flat()) !== JSON.stringify(shotIds))) return '合并故事板须按原顺序引用2至4段，每段1至4个镜头。';
   const episode = project.shots.find(shot => shot.id === shotIds[0])?.data.episodeNumber ?? 1;
   if (shotIds.some(id => { const shot = project.shots.find(shot => shot.id === id); return shot && (shot.data.episodeNumber ?? 1) !== episode; })) return '故事板不能跨集，请按集分别成组。';
   const ordered = project.shots.filter(shot => (shot.data.episodeNumber ?? 1) === episode).sort((a, b) => a.order - b.order);
-  const positions = shotIds.map(id => ordered.findIndex(shot => shot.id === id)).sort((a, b) => a - b);
-  if (positions[0] < 0) return '故事板只能引用本作品的镜头。';
-  if (positions.at(-1) - positions[0] !== shotIds.length - 1) return '故事板需要连续镜头。';
-  const existing = (project.storyboards || []).find(board => board.id === boardId);
+  const positions = shotIds.map(id => ordered.findIndex(shot => shot.id === id));
+  if (!segments) positions.sort((a, b) => a - b);
+  if (positions.some(position => position < 0)) return '故事板只能引用本作品的镜头。';
+  if (exclusions.length) {
+    const skipped = new Set(exclusions);
+    const range = ordered.slice(positions[0], positions.at(-1) + 1);
+    const sequence = range.filter(shot => !skipped.has(shot.id));
+    if (!segments || sequence.length !== shotIds.length || sequence.some((shot, index) => shot.id !== shotIds[index])
+      || (!existing && range.length !== shotIds.length + skipped.size)) return '合并故事板只可跳过明确指定的独立镜头。';
+    let offset = 0;
+    for (const ids of segments) {
+      const start = positions[offset];
+      if (ids.some((id, index) => positions[offset + index] !== start + index)) return '请把独立镜头留在四宫格之间。';
+      offset += ids.length;
+    }
+  } else if (positions.some((position, index) => position !== positions[0] + index)) return '故事板需要连续镜头。';
   // Keep existing groups readable; new membership must fit the audio slots.
-  if ((!existing || shotIds.some(id => !existing.data.shotIds.includes(id)) || shotIds.length !== existing.data.shotIds.length) && storyboardSpeakingCharacters(project, { data: { shotIds } }).length > 3) return '每组最多3个说话角色；请将第四个角色所在镜头分到下一组。';
+  if ((segments || !existing || shotIds.some(id => !existing.data.shotIds.includes(id)) || shotIds.length !== existing.data.shotIds.length) && storyboardSpeakingCharacters(project, { data: { shotIds } }).length > 3) return '每组最多3个说话角色；请将第四个角色所在镜头分到下一组。';
   const tailIds = new Set(ordered.slice(-4).map(shot => shot.id));
   const isTail = ids => ids.length === 4 && ids.every(id => tailIds.has(id));
   // Single-shot repairs coexist with the original multi-shot group.
@@ -61,6 +79,16 @@ const shotCounts = ['zero', 'one', 'two', 'three', 'four', 'five', 'six'];
 const panelsFor = count => count > 4 ? ['top-left', 'top-center', 'top-right', 'bottom-left', 'bottom-center', 'bottom-right'] : panelNames;
 const panelOrder = count => panelsFor(count).slice(0, count).join(', ') + (count < panelsFor(count).length ? `; ignore the empty ${count === 2 ? 'bottom panels' : panelsFor(count).slice(count).join(', ')+' panels'}` : '');
 const dialogueAudioInstruction = '<Audio 1> is the complete dialogue track for this storyboard. Preserve its speech, speaker identities, timing and pauses exactly; do not generate additional speech or audio.\nAudio reuse: fully_copy';
+const continuousPanels = segments => segments.flatMap((ids, index) =>
+  panelNames.slice(0, ids.length).map(panel => `${panel} panel of <Picture ${index + 1}>`));
+const continuousOrder = segments => segments.map((ids, index) =>
+  `<Picture ${index + 1}>: ${panelOrder(ids.length)}`).join(' | ');
+
+export function storyboardSegmentIndex(board, media) {
+  const segment = media?.metadata?.storyboardSegment;
+  const ids = board.data.shotSegments?.[segment?.index];
+  return ids && media.kind === 'image' && JSON.stringify(ids) === JSON.stringify(segment.shotIds) ? segment.index : -1;
+}
 
 export function storyboardAssets(project, board) {
   const ids = new Set(storyboardShots(project, board).flatMap(shot => ['characterIds', 'locationIds', 'propIds'].flatMap(key => shot.data[key] || [])));
@@ -75,6 +103,8 @@ export function storyboardSource(project, board) {
   const dependencies = [...storyboardShots(project, board), ...storyboardAssets(project, board)];
   return {
     shotIds: [...board.data.shotIds],
+    ...(board.data.shotSegments ? { shotSegments: board.data.shotSegments.map(ids => [...ids]) } : {}),
+    ...(board.data.excludedShotIds?.length ? { excludedShotIds: [...board.data.excludedShotIds] } : {}),
     dependencyVersions: Object.fromEntries(dependencies.map(entity => [entity.id, entity.currentVersion])),
     referenceImages: Object.fromEntries(dependencies.map(entity => [entity.id, entity.adoptedMediaIds?.image || (entity.media || []).find(media => media.id === entity.adoptedMediaId && media.kind === 'image')?.id || null])),
     projectVersion: project.versions?.at(-1)?.id,
@@ -90,12 +120,18 @@ export function composeStoryboardPrompt(project, board, kind, config = {}) {
   const video = kind === 'video';
   const audio = video && storyboardAudio(board);
   const shots = storyboardShots(project, board);
+  const segments = board.data.shotSegments;
   const panels = panelsFor(shots.length), grid = shots.length > 4 ? '3×2' : '2×2';
+  const beatPanels = segments && continuousPanels(segments);
   const speech = video ? storyboardSpeech(project, board, config) : null;
   const duration = config.duration === undefined ? storyboardDuration(project, board) : Number(config.duration);
   const total = storyboardDuration(project, board);
   const lines = [
-    video
+    segments
+      ? video
+        ? `Generate one full-screen uninterrupted take. Use these 2×2 images as successive moments within the same moving camera shot: ${continuousOrder(segments)}. Never cut or show the grids, blank cells, captions or borders.`
+        : `Prepare ${segments.length} separate 2×2 reference images in sequence: ${continuousOrder(segments)}. Every used panel is a consecutive moment from a single continuous take. Fill unused cells with solid white and omit labels or captions.`
+      : video
       ? `Create one video clip with ${shotCounts[shots.length]} shots from the ${grid} storyboard in <Picture 1>. Read panels in order: ${panelOrder(shots.length)}. Render each shot full-screen. Do not show the grid, borders, captions or all panels at once. End after the last described shot; do not invent shots for empty cells.`
       : `Create ONE ${grid} storyboard image containing ${shotCounts[shots.length]} distinct shots. Panel order: ${panels.join(', ')}.${shots.length < panels.length ? ` Use only ${panels.slice(0, shots.length).join(', ')}; leave ${shots.length === 2 ? 'both bottom panels' : panels.slice(shots.length).join(', ')+' panels'} empty with solid white, no objects or text.` : ''} Choose one representative still moment per shot. Every panel has the same aspect ratio. No panel numbers, labels, captions or dialogue text. Preserve character and location consistency across panels.`,
     `Global visual style: ${project.style || ''}`,
@@ -121,7 +157,7 @@ export function composeStoryboardPrompt(project, board, kind, config = {}) {
   shots.forEach((shot, index) => {
     const d = shot.data;
     const seconds = total > 0 ? duration * (Number(d.duration) || 0) / total : duration / shots.length;
-    lines.push(`\nPanel ${index + 1} (${panels[index]}), shot ${shot.code} — ${shot.name}`);
+    lines.push(`\n${segments ? `Beat ${index + 1} (${beatPanels[index]})` : `Panel ${index + 1} (${panels[index]})`}, ${shot.code} — ${shot.name}`);
     for (const [key, label] of [['characterIds', 'Characters'], ['locationIds', 'Locations'], ['propIds', 'Props']]) {
       const names = (d[key] || []).map(id => project.assets.find(asset => asset.id === id)?.name).filter(Boolean);
       if (names.length) lines.push(`${label}: ${names.join(', ')}`);
@@ -136,10 +172,10 @@ export function composeStoryboardPrompt(project, board, kind, config = {}) {
     }
     if (video && d.dialogue) lines.push(...(speech.dialogue[index].length ? speech.dialogue[index] : [`Non-spoken source note (do not read aloud): ${d.dialogue}`]));
     if (video) for (const [key, label] of [['camera', 'Camera'], ['transition', 'Transition'], ...(!audio ? [['sound', 'Sound'], ['overall_soundscape', 'Soundscape'], ['non_diegetic_music', 'Music']] : [])]) {
-      if (d[key]) lines.push(`${label}: ${d[key]}`);
+      if (d[key] && (!segments || key !== 'transition')) lines.push(`${label}: ${d[key]}`);
     }
   });
-  if (video) lines.push(`\nTarget duration: ${duration} seconds. The shot timings above are proportional to the planned cut lengths; do not change the source shot plans.`);
+  if (video) lines.push(`\nTarget duration: ${duration} seconds. ${segments ? 'The timings above place beats within the same take and are never cut points.' : 'The shot timings above are proportional to the planned cut lengths; do not change the source shot plans.'}`);
   const extra = board.data[video ? 'videoRequirements' : 'imageRequirements'];
   if (extra) lines.push(`\nAdditional ${video ? 'video' : 'image'} requirements:\n${extra}`);
   return lines.join('\n');
@@ -231,6 +267,8 @@ function storyboardSpeech(project, board, config = {}) {
 
 export function formatStoryboardFinalPrompt(project, board, config = {}) {
   const shots = storyboardShots(project, board);
+  const segments = board.data.shotSegments;
+  const beatPanels = segments && continuousPanels(segments);
   const dialogueAudio = storyboardAudio(board);
   const total = storyboardDuration(project, board), duration = Number(config.duration) || total;
   const {subjects,references,dialogue} = storyboardSpeech(project, board, config);
@@ -244,11 +282,13 @@ export function formatStoryboardFinalPrompt(project, board, config = {}) {
     const d = shot.data, seconds = total > 0 ? duration * (Number(d.duration) || 0) / total : duration / shots.length;
     const start = elapsed; elapsed += seconds;
     const cut = index ? `At ${String(Math.floor(start / 60)).padStart(2,'0')}:${(start % 60).toFixed(3).padStart(6,'0')}, the shot cuts to ` : '';
-    const lines = [`[Shot ${index + 1}] ${cut}the ${panelsFor(shots.length)[index]} panel's composition in <Picture 1>, rendered full-screen. Shot ${shot.code}: ${shot.name}. This shot ends at ${elapsed.toFixed(2)} seconds.`];
+    const lines = [segments
+      ? `[Beat ${index + 1}] ${start.toFixed(2)}–${elapsed.toFixed(2)} seconds, ${beatPanels[index]}, ${shot.code}: ${shot.name}. Maintain the same continuous camera take.`
+      : `[Shot ${index + 1}] ${cut}the ${panelsFor(shots.length)[index]} panel's composition in <Picture 1>, rendered full-screen. Shot ${shot.code}: ${shot.name}. This shot ends at ${elapsed.toFixed(2)} seconds.`];
     for (const [key, label] of [['action','Action'],['shotSize','Shot size'],['composition','Composition'],['mood','Mood'],['transition','Transition']]) {
-      if (d[key]) lines.push(`${label}: ${identify(d[key])}`);
+      if (d[key] && (!segments || key !== 'transition')) lines.push(`${label}: ${identify(d[key])}`);
     }
-    const camera = d.camera?.trim() ? identify(d.camera) :
+    const camera = d.camera?.trim() ? identify(d.camera) : segments ? 'Continue the preceding camera movement and preserve its position and orientation as the next composition develops.' :
       index === 0 ? 'The camera pushes in with small amplitude at slow speed from the storyboard composition, establishing the spatial relationship without changing screen direction.' :
       index === shots.length - 1 ? 'The camera pushes in with small amplitude at slow speed, eases to a stop before the shot ends, and holds the final expression or object state.' :
       /(跑|走|移动|追|奔|穿过)/.test(d.action || '') ? 'The camera tracks the moving subject with small amplitude at a matching speed, keeping the subject within the storyboard framing.' :
@@ -257,12 +297,16 @@ export function formatStoryboardFinalPrompt(project, board, config = {}) {
     if (d.dialogue && !dialogue[index].length) lines.push(`Non-spoken source note (do not read aloud or invent dialogue): ${d.dialogue}`);
     return lines.join('\n');
   });
-  const collect = keys => shots.flatMap((shot, index) => keys.filter(key => shot.data[key]).map(key => `[Shot ${index + 1}] ${shot.data[key]}`)).join('\n');
+  const step = segments ? 'Beat' : 'Shot';
+  const collect = keys => shots.flatMap((shot, index) => keys.filter(key => shot.data[key]).map(key => `[${step} ${index + 1}] ${shot.data[key]}`)).join('\n');
+  const layout = segments
+    ? `Generate a single continuous take. Use the compositions as sequential beats: ${continuousOrder(segments)}. Preserve camera motion and position between beats. Do not cut or show the grids, borders, blank panels or added subtitles.`
+    : `Generate ${shots.length} full-screen shots in ${panelOrder(shots.length)} order. Do not show the grid, borders or added subtitles. End after the last described shot; do not invent shots for empty cells.`;
   return [
-    `subject_definitions:\n<Picture 1> is the adopted storyboard, defining composition and shot order.\n${definitions.join('\n\n')}`,
-    `summary:\n[reference generation${dialogueAudio ? ' + complete dialogue track' : voices.length ? ' + audio reference' : ''}] Generate ${shots.length} full-screen shots in ${panelOrder(shots.length)} order. Do not show the grid, borders or added subtitles. End after the last described shot; do not invent shots for empty cells. Duration: ${duration} seconds. Aspect ratio: ${config.aspectRatio || project.aspectRatio}.`,
-    `retention_analysis:\n<Picture 1>: fully_preserved - preserve its shot-planning role, not the visible grid.\n${subjects.map(({ asset, tag }) => `${tag} (appears in ${shots.flatMap((shot, index) => ['characterIds','locationIds','propIds'].some(key => (shot.data[key] || []).includes(asset.id)) ? [`[Shot ${index + 1}]`] : []).join(', ')}): fully_preserved - retain identity, appearance, clothing, materials and proportions.`).join('\n')}\n${voices.map(({tag}) => `${tag}: reference - use voice timbre without copying the source speech.`).join('\n')}`,
-    `detailed_description:\nVisual style: ${project.style || 'Follow the storyboard visual style'}. Preserve the established camera axis, eyelines and character screen positions across cuts unless a source shot explicitly changes them.\n${details.join('\n\n')}${board.data.videoRequirements ? '\nAdditional requirements: '+board.data.videoRequirements : ''}`,
+    `subject_definitions:\n${segments ? 'The 2×2 reference pictures define consecutive compositions within one take.' : '<Picture 1> is the adopted storyboard, defining composition and shot order.'}\n${definitions.join('\n\n')}`,
+    `summary:\n[reference generation${dialogueAudio ? ' + complete dialogue track' : voices.length ? ' + audio reference' : ''}] ${layout} Duration: ${duration} seconds. Aspect ratio: ${config.aspectRatio || project.aspectRatio}.`,
+    `retention_analysis:\n${segments ? 'Retain the composition and chronological continuity of every populated reference panel.' : '<Picture 1>: fully_preserved - preserve its shot-planning role, not the visible grid.'}\n${subjects.map(({ asset, tag }) => `${tag} (appears in ${shots.flatMap((shot, index) => ['characterIds','locationIds','propIds'].some(key => (shot.data[key] || []).includes(asset.id)) ? [`[${step} ${index + 1}]`] : []).join(', ')}): fully_preserved - retain identity, appearance, clothing, materials and proportions.`).join('\n')}\n${voices.map(({tag}) => `${tag}: reference - use voice timbre without copying the source speech.`).join('\n')}`,
+    `detailed_description:\nVisual style: ${project.style || 'Follow the storyboard visual style'}. ${segments ? 'Preserve the established camera axis, eyelines and character screen positions continuously throughout.' : 'Preserve the established camera axis, eyelines and character screen positions across cuts unless a source shot explicitly changes them.'}\n${details.join('\n\n')}${board.data.videoRequirements ? '\nAdditional requirements: '+board.data.videoRequirements : ''}`,
     `overall_soundscape:\n${dialogueAudio ? 'Use only the complete <Audio 1> track, including its pauses; add no other sound.' : collect(['sound','overall_soundscape']) || 'Natural room or location ambience with synchronized physical sounds; no additional speech.'}`,
     `non_diegetic_music:\n${dialogueAudio ? 'N/A' : collect(['non_diegetic_music','music']) || 'N/A'}`,
   ].join('\n\n');

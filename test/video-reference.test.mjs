@@ -10,11 +10,12 @@ import { createStudio } from '../server/main.mjs';
 const video = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(30)]);
 const resultBytes = Buffer.from('provider bytes are preserved without media decoding');
 const results = ['909', '914', '915'].map(nodeId => ({ nodeId, outputType: 'mp4', url: `https://files.runninghub.ai/${nodeId}.mp4` }));
-async function fixture({ run, download, upload } = {}) {
+async function fixture({ run, download, upload, keys } = {}) {
   const dataDir = await mkdtemp(join(tmpdir(), 'studio-video-reference-'));
   const calls = [];
   const studio = createStudio({ dataDir, importExample: false, forgeSeed: false, generationOptions: {
     getRunningHubKey: () => 'mock-key', inspectCodexImpl: async () => ({}), pollIntervalMs: 1000000,
+    getRunningHubKeys: keys ? () => keys : undefined,
     validateMedia: () => { throw new Error('must not probe or decode reference outputs'); },
     fetchImpl: async (url, options = {}) => {
       url = String(url); calls.push({ url, options });
@@ -29,6 +30,22 @@ async function fixture({ run, download, upload } = {}) {
 }
 
 const input = { content: video, filename: '中文原视频.mp4', operationId: 'reference-operation-1', outputs: ['depth', 'pose', 'mixed'] };
+
+test('simultaneous reference jobs share the same three-per-key limit as generated videos', async () => {
+  const keys = ['mock-reference-pool-first', 'mock-reference-pool-second'];
+  let runs = 0;
+  const f = await fixture({ keys, run: () => Response.json({ taskId: `reference-pool-task-${++runs}`, status: 'RUNNING' }) });
+  try {
+    f.studio.store.setVideoConcurrency(10);
+    const jobInput = index => ({ ...input, content: Buffer.concat([video, Buffer.from(String(index))]), operationId: `reference-pool-operation-${index}` });
+    const jobs = await Promise.all(Array.from({ length: 6 }, (_, index) => f.service.submitVideoReference(jobInput(index))));
+    assert.ok(jobs.every(job => job.status === 'running'));
+    assert.deepEqual(keys.map(key => f.calls.filter(call => call.url.includes('/run/') && call.options.headers.Authorization === `Bearer ${key}`).length), [3, 3]);
+    await assert.rejects(f.service.submitVideoReference(jobInput(6)), { code: 'ACTIVE_VIDEO_TASK' });
+    assert.equal(runs, 6);
+    assert.equal(f.service.preparingKeys.size, 0);
+  } finally { await f.cleanup(); }
+});
 
 test('reference workflow inspection uses a read-only endpoint and returns only its graph', async () => {
   const graph = { '1': { class_type: 'VHS_LoadVideo', inputs: { video: 'example.mp4' } } };

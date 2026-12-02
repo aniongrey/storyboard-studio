@@ -480,6 +480,26 @@ test('a missing or unreadable RunningHub key rejects the whole queue before any 
   } finally { await broken.cleanup(); }
 });
 
+test('disabling every key keeps queued items pending and enabling a key resumes submission', async () => {
+  const f = await fixture();
+  const entry = { key: 'mock-auto-queue-key', enabled: true };
+  f.service.getRunningHubKeys = () => [entry];
+  try {
+    const [board] = await boardsWithImages(f, 1);
+    const run = await f.queue.create({ projectId: f.project.id, entityIds: [board.id] });
+    entry.enabled = false;
+    await f.queue.tick();
+    assert.equal(f.store.getAutoRun(run.id).items[0].status, 'pending');
+    assert.match(f.store.getAutoRun(run.id).note, /等待启用/);
+    assert.equal(f.submissions().length, 0);
+    await assert.rejects(f.queue.create({ projectId: f.project.id, entityIds: [board.id] }), { status: 409 });
+    entry.enabled = true;
+    await waitFor(() => f.store.getAutoRun(run.id).status === 'completed');
+    assert.equal(f.submissions().length, 1);
+    assert.equal(f.store.getAutoRun(run.id).items[0].status, 'ready');
+  } finally { await f.cleanup(); }
+});
+
 test('HTTP: auto grouping, concurrency settings, account detection and queue lifecycle', async () => {
   const temp = await mkdtemp(join(tmpdir(), 'studio-autoqueue-http-'));
   const calls = [];
@@ -514,9 +534,9 @@ test('HTTP: auto grouping, concurrency settings, account detection and queue lif
     response = await fetch(`${base}/api/settings/video-concurrency/detect`, { method: 'POST', headers, body: JSON.stringify({}) });
     assert.equal(response.status, 200, await response.clone().text());
     const detected = await response.json();
-    assert.equal(detected.account.concurrentLimit, 6);
+    assert.equal(detected.account.concurrentLimit, 3);
     assert.equal(detected.account.apiKeyType, 'EXCLUSIVE');
-    assert.equal(detected.settings.accountConcurrency.concurrentLimit, 6);
+    assert.equal(detected.settings.accountConcurrency.concurrentLimit, 3);
     assert.ok(calls.some(call => call.url.endsWith('/queue/status') && call.method === 'GET'));
     // 队列只收录已经采用四宫格的组：没有四宫格的组被跳过，一个都没有时直接拒绝排队。
     const boards = studio.store.getProject(projectId).storyboards.slice(0, 2);

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { get } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -58,6 +58,41 @@ test('media playback cancels quietly, closes file reads and still reports disk e
         assert.equal(read.stream.readableEnded, false, 'cancelled playback must stop reading before EOF');
         await tick();
         assert.deepEqual(errors, [], 'normal player cancellation must not reach the error logger');
+      });
+    }
+
+    const realFile = await realpath(file);
+    for (const range of [undefined, 'bytes=0-']) {
+      await t.test(`disconnect during file lookup, ${range || 'full download'}`, { timeout: 5000 }, async t => {
+        const stat = fs.promises.stat;
+        const lookupReady = Promise.withResolvers();
+        const resumeLookup = Promise.withResolvers();
+        t.mock.method(fs.promises, 'stat', async (...args) => {
+          const result = await stat(...args);
+          if (args[0] === realFile) {
+            lookupReady.resolve();
+            await resumeLookup.promise;
+          }
+          return result;
+        });
+        const responseClosed = Promise.withResolvers();
+        const watchClose = (_req, res) => res.once('close', responseClosed.resolve);
+        server.prependOnceListener('request', watchClose);
+        const readCount = reads.length, errorCount = errors.length;
+        const request = get(endpoints[1], { agent: false, headers: range ? { Range: range } : {} });
+        request.once('error', lookupReady.reject);
+        t.after(() => {
+          server.removeListener('request', watchClose);
+          request.destroy();
+          resumeLookup.resolve();
+        });
+        await lookupReady.promise;
+        request.destroy();
+        await responseClosed.promise;
+        resumeLookup.resolve();
+        await tick();
+        assert.deepEqual(errors.slice(errorCount).map(error => error.code), [], 'disconnect must not reach the error logger');
+        assert.equal(reads.length, readCount, 'disconnect must not open a file stream');
       });
     }
 

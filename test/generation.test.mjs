@@ -30,6 +30,115 @@ function configuredVideo(mediaId) {
   else for (const n of config.nodeInfoList) if (['141', '142', '143'].includes(n.nodeId)) n.fieldValue = `openapi/user-${n.nodeId}.png`;
   return config;
 }
+
+test('two RunningHub keys run three jobs each, keep uncertain jobs reserved, and reuse freed slots', async () => {
+  const keys = ['mock-first-pool-key-123456', 'mock-second-pool-key-123456'], calls = [];
+  const f = await fixture({ getRunningHubKeys: () => keys, pollIntervalMs: 1000000,
+    fetchImpl: async (url, options) => {
+      calls.push({ url, authorization: options.headers.Authorization });
+      return Response.json({ taskId: `pool-task-${calls.length}`, status: 'RUNNING' });
+    } });
+  try {
+    f.store.setVideoConcurrency(8);
+    const makePreview = () => f.service.prepare({ projectId: f.project.id, entityId: f.project.shots[0].id, kind: 'video', videoConfig: configuredVideo() });
+    const jobs = [];
+    for (let index = 0; index < 6; index++) {
+      const preview = await makePreview();
+      jobs.push(await f.service.submit({ previewId: preview.id, operationId: `pool-operation-${index}` }));
+    }
+    assert.deepEqual(keys.map(key => calls.filter(call => call.authorization === `Bearer ${key}`).length), [3, 3]);
+    f.store.updateJob(jobs[0].id, { status: 'query_failed' });
+    f.store.updateJob(jobs[1].id, { status: 'submission_unknown' });
+    const overflow = await makePreview();
+    await assert.rejects(f.service.submit({ previewId: overflow.id, operationId: 'pool-overflow-operation' }), { code: 'ACTIVE_VIDEO_TASK' });
+    assert.equal(calls.length, 6);
+    assert.deepEqual((await f.service.runningHubState()).keys.map(key => key.activeCount), [3, 3]);
+    f.store.updateJob(jobs[0].id, { status: 'ready' });
+    const next = await makePreview();
+    const replacement = await f.service.submit({ previewId: next.id, operationId: 'pool-replacement-operation' });
+    assert.equal(replacement.runningHubKeyId, jobs[0].runningHubKeyId);
+    assert.equal(calls.length, 7);
+    assert.ok(keys.every(key => !JSON.stringify(f.store.allJobs()).includes(key)));
+  } finally { await f.cleanup(); }
+});
+
+test('uploads, submission and queries stay on the preview key across concurrent requests and restart', async () => {
+  const keys = ['mock-upload-pool-first-123456', 'mock-upload-pool-second-123456'], calls = [];
+  const fetchImpl = async (url, options) => {
+    const keyIndex = keys.findIndex(key => options.headers.Authorization === `Bearer ${key}`);
+    assert.ok(keyIndex >= 0);
+    calls.push({ url, keyIndex, body: options.body });
+    if (url.endsWith('/media/upload/binary')) return Response.json({ code: 0, data: { fileName: `openapi/key-${keyIndex}.png` } });
+    if (url.includes('/run/')) {
+      assert.ok(JSON.parse(options.body).nodeInfoList.filter(node => node.fieldName === 'image' && node.fieldValue !== 'None').every(node => node.fieldValue === `openapi/key-${keyIndex}.png`));
+      return Response.json({ taskId: `upload-task-${keyIndex}`, status: 'RUNNING' });
+    }
+    assert.equal(JSON.parse(options.body).taskId, `upload-task-${keyIndex}`);
+    return Response.json({ status: 'RUNNING' });
+  };
+  const f = await fixture({ getRunningHubKeys: () => keys, fetchImpl, pollIntervalMs: 1000000 });
+  let restarted;
+  try {
+    f.store.setVideoConcurrency(6);
+    const media = await reference(f);
+    const input = { projectId: f.project.id, entityId: f.project.shots[0].id, kind: 'video', referenceMediaIds: [media.id], videoConfig: configuredVideo(media.id) };
+    const previews = await Promise.all([f.service.prepare(input), f.service.prepare(input)]);
+    assert.notEqual(previews[0].runningHubKeyId, previews[1].runningHubKeyId);
+    const jobs = await Promise.all(previews.map((preview, index) => f.service.submit({ previewId: preview.id, operationId: `upload-pool-operation-${index}` })));
+    assert.deepEqual(jobs.map(job => job.status), ['running', 'running']);
+    f.service.close();
+    restarted = new GenerationService({ store: f.store, dataDir: f.dataDir, getRunningHubKeys: () => [...keys].reverse(), fetchImpl, pollIntervalMs: 1000000 });
+    for (const job of jobs) await restarted.retry(job.id);
+    assert.equal(calls.filter(call => call.url.endsWith('/query')).length, 2);
+    for (const key of keys) assert.ok(!JSON.stringify(f.store.allJobs()).includes(key));
+    restarted.getRunningHubKeys = () => [keys[1]];
+    const removedJob = jobs.find(job => job.runningHubKeyId === digest(keys[0]));
+    await restarted.retry(removedJob.id);
+    assert.equal(f.store.getJob(removedJob.id).status, 'query_failed');
+    assert.match(f.store.getJob(removedJob.id).error, /Key 已移除/);
+    assert.equal(calls.filter(call => call.url.endsWith('/query')).length, 2);
+  } finally { restarted?.close(); await f.cleanup(); }
+});
+
+test('every configured key is blocked from prompts and redacted from provider errors', async () => {
+  const keys = ['mock-private-pool-first-123456', 'mock-private-pool-second-123456'];
+  const f = await fixture({ getRunningHubKeys: () => keys, fetchImpl: async () => { throw new Error(keys.join(' ')); } });
+  try {
+    for (const key of keys) await assert.rejects(f.service.prepare({ projectId: f.project.id, entityId: f.project.assets[0].id, kind: 'image', prompt: key }), { code: 'CREDENTIALS_IN_INPUT' });
+    await assert.rejects(f.service.videoWorkflowInfo('reference'), reason => keys.every(key => !reason.message.includes(key)));
+    const state = await f.service.runningHubState();
+    assert.equal(state.totalConcurrency, 6);
+    assert.ok(keys.every(key => !JSON.stringify(state).includes(key)));
+  } finally { await f.cleanup(); }
+});
+
+test('disabled keys stop receiving new tasks while existing jobs can still be queried', async () => {
+  const entries = [{ key: 'mock-toggle-key-first-123456', enabled: true }, { key: 'mock-toggle-key-second-123456', enabled: true }], calls = [];
+  const f = await fixture({ getRunningHubKeys: () => entries, pollIntervalMs: 1000000, fetchImpl: async (url, options) => {
+    calls.push({ url, authorization: options.headers.Authorization });
+    return Response.json({ taskId: `toggle-task-${calls.length}`, status: 'RUNNING' });
+  } });
+  try {
+    f.store.setVideoConcurrency(6);
+    const preview = () => f.service.prepare({ projectId: f.project.id, entityId: f.project.shots[0].id, kind: 'video', videoConfig: configuredVideo() });
+    const first = await preview(), job = await f.service.submit({ previewId: first.id, operationId: 'toggle-first-operation' });
+    const pending = await preview();
+    entries[1].enabled = false;
+    await assert.rejects(f.service.submit({ previewId: pending.id, operationId: 'toggle-disabled-preview' }), { code: 'RUNNINGHUB_KEY_DISABLED' });
+    entries[0].enabled = false;
+    await f.service.retry(job.id);
+    assert.equal(f.store.getJob(job.id).status, 'running');
+    assert.equal(calls.at(-1).authorization, `Bearer ${entries[0].key}`);
+    await assert.rejects(preview(), { code: 'RUNNINGHUB_KEY_DISABLED' });
+    assert.equal((await f.service.runningHubState()).totalConcurrency, 0);
+    entries[1].enabled = true;
+    const next = await preview();
+    const nextJob = await f.service.submit({ previewId: next.id, operationId: 'toggle-second-operation' });
+    assert.equal(nextJob.runningHubKeyId, digest(entries[1].key));
+    assert.equal(calls.filter(call => call.url.includes('/run/')).length, 2);
+    assert.equal((await f.service.runningHubState()).enabledKeyCount, 1);
+  } finally { await f.cleanup(); }
+});
 async function reference(f) {
   const entity = f.project.assets[0], file = `projects/${f.project.id}/reference.png`, bytes = Buffer.from('a mock image for validator injection');
   await mkdir(join(f.dataDir, 'projects', f.project.id), { recursive: true }); await writeFile(join(f.dataDir, file), bytes);
@@ -693,6 +802,25 @@ test('shot previews reject another shot media before any upload and unused slots
 
 
 const validationFailure={result:false,error:{type:'prompt_outputs_failed_validation'},outputs_to_execute:[],node_errors:{'159':{errors:[{type:'value_not_in_list'}]}}};
+test('an explicit v2 queue refusal can be reconciled without issuing another request', async () => {
+  const message = 'api queue limit reached, please retry later | API 并发数已达上线，请降低并发或稍后重试';
+  let calls = 0;
+  const f = await fixture({getRunningHubKey:() => 'mock-test-key', fetchImpl:async () => {
+    calls++;
+    return Response.json({status:'FAILED', errorMessage:message});
+  }});
+  try {
+    const preview = await f.service.prepare({projectId:f.project.id, entityId:f.project.shots[0].id, kind:'video', videoConfig:{}});
+    const job = await f.service.submit({previewId:preview.id, operationId:'queue-refusal-test'});
+    assert.equal(job.status,'failed');
+    assert.equal(job.errorCode,'PROVIDER_CONCURRENCY_REJECTED');
+    f.store.updateJob(job.id,{status:'submission_unknown',error:message});
+    assert.equal((await f.service.retry(job.id)).status,'failed');
+    f.store.updateJob(job.id,{status:'submission_unknown',error:'fetch failed'});
+    await assert.rejects(f.service.retry(job.id),/不能安全重试/);
+    assert.equal(calls,1);
+  } finally { await f.cleanup(); }
+});
 test('removed H3 node is omitted and an explicit missing-node rejection recovers without resubmission',async()=>{
  const message='NODE_INFO_MISMATCH(nodeId=158, fieldName=value, reason=node_not_found_in_workflow)';
  assert.equal(DEFAULT_VIDEO_CONFIG.nodeInfoList.some(node=>node.nodeId==='158'),false);
@@ -728,6 +856,7 @@ test('explicit validation rejection is failed, releases lock, and legacy records
   f.store.updateJob(job.id,{status:'submission_unknown',error:JSON.stringify(validationFailure)});
   await f.service.recover();assert.equal(f.store.getJob(job.id).status,'failed');assert.equal(runs,1);
   assert.equal(isValidationRejection({promptTips:JSON.stringify(validationFailure)}),true);
+  assert.equal(isValidationRejection({errorMessage:JSON.stringify(validationFailure)}),true);
   assert.equal(isValidationRejection({message:JSON.stringify(validationFailure),taskId:'known-task'}),false);
   assert.equal(isValidationRejection({message:'network timeout'}),false);
   assert.equal(isValidationRejection({...validationFailure,outputs_to_execute:['157']}),false);
@@ -758,7 +887,7 @@ test('the first/last-frame profile maps 137/143, drives the end-frame toggle fro
 
     const preview = await f.service.prepare({ projectId: f.project.id, entityId: entity.id, kind: 'video',
       prompt: '首帧到尾帧的完整提示词', referenceMediaIds: [media.id],
-      videoConfig: { ...structuredClone(FRAME_VIDEO_CONFIG), frameBindings: { first: media.id, last: null }, useLastFrame: false } });
+      videoConfig: { ...structuredClone(FRAME_VIDEO_CONFIG), duration: '7', frameBindings: { first: media.id, last: null }, useLastFrame: false } });
     assert.deepEqual(preview.blockers, []);
     assert.equal(uploads, 1);
     const request = Object.fromEntries(preview.request.nodeInfoList.map(item => [`${item.nodeId}.${item.fieldName}`, item.fieldValue]));
@@ -766,10 +895,12 @@ test('the first/last-frame profile maps 137/143, drives the end-frame toggle fro
     assert.equal(request['143.image'], 'openapi/frame.png');
     assert.equal(request['159.value'], 'false');
     assert.equal(request['136.prompt'], preview.prompt);
-    assert.equal(request['135.value'], '10');
+    assert.equal(request['200.value'], '7');
+    assert.equal(request['135.value'], undefined);
     assert.equal(request['142.value'], '0.9');
     assert.equal(preview.output.resolution, '720p');
-    assert.equal(request['174.value'], 'false');
+    assert.equal(request['183.value'], 'false');
+    assert.equal(request['174.value'], undefined);
     assert.equal(preview.request.nodeInfoList.some(item => item.fieldName === 'aspect_ratio'), false);
     assert.equal(preview.request.nodeInfoList.some(item => item.fieldName === 'lora_name'), false);
     assert.equal(preview.request.nodeInfoList.length, FRAME_VIDEO_CONFIG.nodeInfoList.length);

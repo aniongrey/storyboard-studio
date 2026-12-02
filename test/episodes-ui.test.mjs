@@ -5,9 +5,10 @@ import { runInNewContext } from 'node:vm';
 import { storyboardShots, storyboardSummary, storyboardDuration } from '../public/storyboard.mjs';
 
 const app = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+const window = { location: new URL('http://127.0.0.1:4318/'), history: { replaceState() {} } };
 
 test('state refresh selects a remaining episode when the selected episode has been removed', async () => {
-  const context = { state: { project: { id: 'project_1' } }, currentEpisode: 1, selectedId: null, hasCustomVideoConfig: true,
+  const context = { state: { project: { id: 'project_1' } }, view: 'overview', stateReadId: 0, currentEpisode: 1, selectedId: null, window, URLSearchParams,
     api: async () => ({ project: { id: 'project_1', episodes: [2], episodeNames: { 2: '第1集打标版' } } }) };
   runInNewContext(app.slice(app.indexOf('async function loadState('), app.indexOf('function resetSelection(')), context);
   await context.loadState(false);
@@ -18,7 +19,7 @@ test('state refresh selects a remaining episode when the selected episode has be
 });
 
 test('initial load chooses the highest episode number and refresh preserves a manual selection', async () => {
-  const context = { state: { project: null }, currentEpisode: null, selectedId: null, hasCustomVideoConfig: true,
+  const context = { state: { project: null }, view: 'overview', stateReadId: 0, currentEpisode: null, selectedId: null, window, URLSearchParams,
     api: async () => ({ project: { id: 'project_1', episodes: [3, 12, 1] } }) };
   runInNewContext(app.slice(app.indexOf('async function loadState('), app.indexOf('function resetSelection(')), context);
   await context.loadState(false);
@@ -105,7 +106,7 @@ test('storyboard member titles remain visible in every editor tab', () => {
   context.selected = () => board;
   context.adoptedId = () => null;
   context.renderEditForm = context.renderGeneration = context.renderMedia = context.renderVersions = () => {};
-  runInNewContext(app.slice(app.indexOf('function renderEditor('), app.indexOf('function field(')), context);
+  runInNewContext(app.slice(app.indexOf('function renderEditorHeader('), app.indexOf('function field(')), context);
   for (const tab of ['edit', 'generate', 'video', 'media', 'versions']) {
     context.editorTab = tab;
     context.renderEditor(container);

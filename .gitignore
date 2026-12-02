@@ -9,6 +9,7 @@ node_modules/
 /downloads/
 /output/
 /outputs/
+/exports/
 /production-prep/
 /projects/
 /tmp/
@@ -30,6 +31,7 @@ node_modules/
 !/docs/因果剧本工作台.md
 !/docs/提示词编写经验与避坑.md
 !/docs/MiniMax-H3-提示词指南.md
+!/docs/角色语音与情绪使用指南.md
 !/docs/agent-rules-backup-20261103/
 
 # 含固定作品、任务或音色映射的本机制作脚本。
@@ -38,3 +40,18 @@ node_modules/
 /scripts/submit-storyboards.mjs
 /scripts/tts-dialogue.mjs
 /scripts/wait-autoqueue.mjs
+
+# 本机制作产物：成片、合成图、音轨与制作工作目录；只忽略，不删除。
+/.tmp/
+/*.mp4
+/*.png
+/*_导入稿_v01.md
+/lim18-19-inspect-snapshot.json
+/15-T-production/
+/15-T-production-v3/
+/15T-16T-production-v2/
+/rps-ep09-sb166-v02/
+/rps-ep09-storyboard-images-v01/
+/rps-ep11-lights-out-v1/
+/sb11-back-pull-video-v02-20261122/
+/tofu-wife-ep01-v1/

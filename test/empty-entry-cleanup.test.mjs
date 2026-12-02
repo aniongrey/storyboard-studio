@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createStudio } from '../server/main.mjs';
@@ -28,9 +28,48 @@ async function fixture() {
   const base = `http://127.0.0.1:${server.address().port}`;
   const state = await (await fetch(`${base}/api/state`)).json();
   const headers = { 'Content-Type': 'application/json', 'X-Studio-Token': state.csrfToken };
-  return { studio, project, other, oldShots, oldBoard, currentBoard, body, headers, base,
+  return { dataDir, studio, project, other, oldShots, oldBoard, currentBoard, body, headers, base,
     async close() { await new Promise(resolve => server.close(resolve)); studio.close(); await rm(dataDir, { recursive: true, force: true }); } };
 }
+
+test('deleting selected boards removes only their images and permits an insertion at the former boundary', async () => {
+  const f = await fixture();
+  try {
+    const projectId = f.project.id;
+    const board = f.oldBoard;
+    const file = `projects/${projectId}/assets/${board.id}/versions/media-example/asset.png`;
+    const filePath = path.join(f.dataDir, file);
+    await mkdir(path.dirname(filePath), { recursive: true });
+    await writeFile(filePath, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    const image = f.studio.store.addMedia(projectId, board.id, { kind: 'image', file, baseVersion: board.currentVersion });
+    f.studio.store.adopt(projectId, board.id, image.id);
+    const current = f.studio.store.getProject(projectId);
+    const other = f.studio.store.getProject(f.other.id);
+    const anchor = f.oldShots[1];
+    const request = { text: '# 插入测试\n### 场景A：家\n#### 镜头 301B-A｜转头\n- **时长**：1.4s\n- **AI视频提示词**：转头。', filename: '插入.md',
+      episodeNumber: 3, beforeShotId: anchor.id, baseVersion: anchor.currentVersion };
+    const append = body => fetch(`${f.base}/api/projects/${projectId}/append-import`, { method: 'POST', headers: f.headers, body: JSON.stringify(body) });
+    assert.equal((await append(request)).status, 409);
+    const remove = body => fetch(`${f.base}/api/projects/${projectId}/storyboards`, { method: 'DELETE', headers: f.headers, body: JSON.stringify(body) });
+    assert.equal((await remove({ boardIds: [board.id], baseUpdatedAt: 'old' })).status, 409);
+    assert.equal((await remove({ boardIds: [board.id, f.currentBoard.id], baseUpdatedAt: current.updatedAt })).status, 409);
+    await access(filePath);
+    const response = await remove({ boardIds: [board.id], baseUpdatedAt: current.updatedAt });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { deletedStoryboards: 1, deletedImages: 1, fileErrors: [] });
+    await assert.rejects(access(filePath), { code: 'ENOENT' });
+    assert.throws(() => f.studio.store.getMedia(image.id), { status: 404 });
+    assert.equal((await append({ ...request, baseVersion: 'old' })).status, 409);
+    const inserted = await append(request);
+    assert.equal(inserted.status, 200);
+    const project = (await inserted.json()).project;
+    assert.deepEqual(project.storyboards, current.storyboards.filter(item => item.id !== board.id));
+    assert.deepEqual(project.shots.filter(shot => shot.data.episodeNumber === 3).map(shot => shot.code), ['301-A', '301B-A', '302-A', '401-A']);
+    assert.equal(project.shots.find(shot => shot.code === '301B-A').data.sceneId, anchor.data.sceneId);
+    assert.equal(project.shots.find(shot => shot.id === anchor.id).currentVersion, anchor.currentVersion);
+    assert.deepEqual(f.studio.store.getProject(f.other.id), other);
+  } finally { await f.close(); }
+});
 
 test('empty-entry cleanup is CSRF protected, atomic, scoped, version checked and restorable', async () => {
   const f = await fixture();

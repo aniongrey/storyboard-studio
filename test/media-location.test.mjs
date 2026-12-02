@@ -76,3 +76,45 @@ test('image video and audio cards each reveal their own registered media ID', as
   assert.deepEqual(requests.map(r=>r.url).sort(),['audio','image','video'].map(kind=>`/api/media/media-${kind}/reveal`));
   assert.ok(requests.every(r=>r.options.method==='POST'));
 });
+
+test('a media image opens in the current page and supports zoom, left drag and double-click to close', async () => {
+  const app=await readFile(new URL('../public/app.js',import.meta.url),'utf8');
+  const node=(tag,attrs,...children)=>({tag,attrs,children,style:{}});
+  let opened,closed=0;
+  const context={
+    node,button:(content,onClick,className)=>node('button',{onClick,className},content),state:{},mediaRatio:()=>1,
+    openModal:(title,[viewport],className)=>{opened={title,viewport,className};},modal:{close:()=>closed++},
+  };
+  runInNewContext(app.slice(app.indexOf('function mediaUrl('),app.indexOf('function mediaCaption(')),context);
+  const entity={name:'镜头'};
+  const thumbnail=context.mediaElement(entity,{id:'image-1',kind:'image',sha256:'original',file:'test.png'});
+  assert.equal(thumbnail.children[0].attrs.src,'/api/media/image-1?v=original&thumbnail=1');
+  thumbnail.attrs.onClick();
+  assert.equal(opened.title,'test.png');
+  assert.equal(opened.className,'media-image-dialog');
+  const {viewport}=opened,[image]=viewport.children;
+  assert.equal(image.attrs.src,'/api/media/image-1?v=original');
+  viewport.getBoundingClientRect=()=>({left:100,top:150,width:400,height:300});
+  let wheelPrevented=false,captured;
+  viewport.setPointerCapture=id=>{captured=id;};
+  viewport.attrs.onWheel({deltaY:-100,deltaMode:0,clientX:300,clientY:300,preventDefault:()=>{wheelPrevented=true;}});
+  assert.ok(wheelPrevented);
+  assert.match(image.style.transform,/^translate\(0px, 0px\) scale\(1\.2/);
+  const start={pointerId:1,clientX:300,clientY:300};
+  const move={pointerId:1,clientX:320,clientY:285};
+  viewport.attrs.onPointerDown({...start,button:2});
+  viewport.attrs.onPointerMove(move);
+  assert.equal(captured,undefined);
+  assert.match(image.style.transform,/^translate\(0px, 0px\)/);
+  viewport.attrs.onPointerDown({...start,button:0});
+  assert.equal(captured,1);
+  viewport.attrs.onPointerMove(move);
+  assert.match(image.style.transform,/^translate\(20px, -15px\)/);
+  viewport.attrs.onPointerUp(move);
+  viewport.attrs.onPointerMove(start);
+  assert.match(image.style.transform,/^translate\(20px, -15px\)/);
+  viewport.attrs.onDblClick();
+  assert.equal(closed,1);
+  assert.equal(context.mediaElement(entity,{id:'video',kind:'video'}).tag,'video');
+  assert.equal(context.mediaElement(entity,{id:'audio',kind:'audio'}).tag,'div');
+});

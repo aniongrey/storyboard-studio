@@ -8,7 +8,8 @@ import { inspectCodex, runPromptTask } from './codex.mjs';
 import { VIDEO_ASPECT_RATIOS, planVideoOutput, resizeVideoOutput, validateNativeVideoOutput } from './video-output.mjs';
 import { mediaUploadProblem, VIDEO_REFERENCE_UPLOAD_MAX_BYTES } from '../public/media-limits.mjs';
 import { sniffMedia } from './media.mjs';
-import { composeStoryboardPrompt, storyboardFinalPrompt, storyboardProblem, storyboardShots, storyboardAssets, storyboardDuration, storyboardSource, storyboardSpeakingCharacters, storyboardAudio } from '../public/storyboard.mjs';
+import { VIDEO_CONCURRENCY_PER_KEY } from './store.mjs';
+import { composeStoryboardPrompt, storyboardFinalPrompt, storyboardProblem, storyboardShots, storyboardAssets, storyboardDuration, storyboardSource, storyboardSpeakingCharacters, storyboardAudio, storyboardSegmentIndex } from '../public/storyboard.mjs';
 export { VIDEO_OUTPUT_RESOLUTIONS, VIDEO_ASPECT_RATIOS, planVideoOutput } from './video-output.mjs';
 
 const BASE = 'https://www.runninghub.ai/openapi/v2';
@@ -35,15 +36,15 @@ export const DEFAULT_VIDEO_CONFIG = {
     node('169', 'value', 'false'),
   ],
 };
-// 首尾帧工作流的 9 个可调节点：137 图1/首帧、143 图2/尾帧、159 尾帧开关、135 时长、
-// 142 像素/百万、136 提示词、174 仅Zip输出、175 LoRA。没有比例节点：输出比例跟随首帧。
+// 首尾帧工作流的 9 个可调节点：137 图1/首帧、143 图2/尾帧、159 尾帧开关、200 时长、
+// 142 像素/百万、136 提示词、183 仅Zip输出、175 LoRA。没有比例节点：输出比例跟随首帧。
 export const FRAME_VIDEO_CONFIG = {
   mode: 'frames', workflowId: FRAME_WORKFLOW, duration: '10', pixels: '0.9', outputResolution: '720p',
   frameBindings: { first: null, last: null }, useLastFrame: true, instanceType: DEFAULT_INSTANCE_TYPE, usePersonalQueue: false,
   nodeInfoList: [
     node('137', 'image', 'None'), node('143', 'image', 'None'), node('159', 'value', 'true'),
-    node('142', 'value', '0.9'), node('135', 'value', '10'), node('136', 'prompt', ''),
-    node('174', 'value', 'false'), node('175', 'strength_model', '0'),
+    node('142', 'value', '0.9'), node('200', 'value', '10'), node('136', 'prompt', ''),
+    node('183', 'value', 'false'), node('175', 'strength_model', '0'),
   ],
 };
 export const VIDEO_PROFILES = { reference: DEFAULT_VIDEO_CONFIG, frames: FRAME_VIDEO_CONFIG };
@@ -76,9 +77,10 @@ function runningHubOutputUrl(value) {
 const ACTIVE_VIDEO_STATES = ['preparing', 'submitting', 'queued', 'running', 'downloading', 'query_failed', 'submission_unknown'];
 const AUDIO_REFERENCE_NODES = new Set(['144', '160', '189']);
 const credentialField = name => /api.?key|authorization|token|password|secret|credential/i.test(name);
+const queueRefusal = 'api queue limit reached, please retry later | API 并发数已达上线，请降低并发或稍后重试';
 export function isValidationRejection(value) {
   if (!value || typeof value !== 'object' || value.taskId || value.data?.taskId) return false;
-  const candidates = [value, value.promptTips, value.message, value.msg, value.failedReason];
+  const candidates = [value, value.promptTips, value.message, value.errorMessage, value.msg, value.failedReason];
   return candidates.some(candidate => {
     if (typeof candidate === 'string') {
       if (/^NODE_INFO_MISMATCH\(nodeId=\d+, fieldName=[a-zA-Z0-9_]+, reason=node_not_found_in_workflow\)$/.test(candidate)) return true;
@@ -89,13 +91,13 @@ export function isValidationRejection(value) {
       candidate.node_errors && Object.keys(candidate.node_errors).length > 0;
   });
 }
-function assertNoCredentials(value, key, depth = 0) {
+function assertNoCredentials(value, keys, depth = 0) {
   if (depth > 40) throw error('配置嵌套过深');
-  if (typeof value === 'string' && key && value.includes(key)) throw error('提示词或配置含已配置的 API Key；请移除凭据后再预览。', 400, 'CREDENTIALS_IN_INPUT');
+  if (typeof value === 'string' && keys.some(key => value.includes(key))) throw error('提示词或配置含已配置的 API Key；请移除凭据后再预览。', 400, 'CREDENTIALS_IN_INPUT');
   if (!value || typeof value !== 'object') return;
   for (const [name, child] of Object.entries(value)) {
     if (credentialField(name)) throw error('提示词与工作流 JSON 不接受凭据字段；请使用专用密钥设置。', 400, 'CREDENTIALS_IN_INPUT');
-    assertNoCredentials(child, key, depth + 1);
+    assertNoCredentials(child, keys, depth + 1);
   }
 }
 
@@ -171,15 +173,45 @@ function makeInstructions(preview, directory, appRoot) {
 }
 
 export class GenerationService {
-  constructor({ store, dataDir, appRoot, getRunningHubKey = () => '', codexPath, fetchImpl = globalThis.fetch,
+  constructor({ store, dataDir, appRoot, getRunningHubKey = () => '', getRunningHubKeys = async () => [await getRunningHubKey()].filter(Boolean), codexPath, fetchImpl = globalThis.fetch,
     validateMedia, inspectCodexImpl = inspectCodex, resizeVideoImpl = resizeVideoOutput, pollIntervalMs = 5000 }) {
-    Object.assign(this, { store, dataDir: resolve(dataDir), appRoot, getRunningHubKey, codexPath, fetchImpl,
+    Object.assign(this, { store, dataDir: resolve(dataDir), appRoot, getRunningHubKey, getRunningHubKeys, codexPath, fetchImpl,
       validateMedia, inspectCodexImpl, resizeVideoImpl, pollIntervalMs });
     this.previews = new Map(); this.polling = new Map(); this.inFlight = new Set(); this.closed = false;
+    this.preparingKeys = new Map();
     this.refreshChain = Promise.resolve();
     this.downloads = new Map();
   }
   _jobs() { return this.store.allJobs(); }
+  async runningHubKeys() {
+    const entries = (await this.getRunningHubKeys()).filter(Boolean).map(entry => typeof entry === 'string' ? { key: entry, enabled: true } : entry);
+    return [...new Map(entries.map(entry => [entry.key, { id: sha(entry.key), key: entry.key, enabled: entry.enabled !== false }])).values()];
+  }
+  async runningHubState() {
+    const keys = await this.runningHubKeys(), active = this._jobs().filter(job => job.kind === 'video' && ACTIVE_VIDEO_STATES.includes(job.status));
+    const enabledKeyCount = keys.filter(key => key.enabled).length;
+    return { configured: keys.length > 0, keyCount: keys.length, enabledKeyCount, perKeyConcurrency: VIDEO_CONCURRENCY_PER_KEY,
+      totalConcurrency: enabledKeyCount * VIDEO_CONCURRENCY_PER_KEY,
+      keys: keys.map(({ id, enabled }, index) => ({ id, enabled, label: `Key ${index + 1}`, activeCount: active.filter(job => (job.runningHubKeyId || keys[0]?.id) === id).length })) };
+  }
+  async _videoKey(keyId, preparationId) {
+    const keys = await this.runningHubKeys();
+    if (!keys.length) throw error('未配置 RunningHub API Key', 409);
+    if (keyId) {
+      if (!keys.some(key => key.id === keyId)) throw error('本任务使用的 RunningHub Key 已移除，请恢复该 Key 后续查或重新准备未提交的预览。', 409);
+      if (!keys.find(key => key.id === keyId).enabled) throw error('此 RunningHub Key 已停用，请启用或重新准备预览。', 409, 'RUNNINGHUB_KEY_DISABLED');
+      return keyId;
+    }
+    const available = keys.filter(key => key.enabled);
+    if (!available.length) throw error('全部 RunningHub Key 已停用，请先在设置里启用。', 409, 'RUNNINGHUB_KEY_DISABLED');
+    const active = this._jobs().filter(job => job.kind === 'video' && ACTIVE_VIDEO_STATES.includes(job.status));
+    const legacyId = keys[0].id, submitted = new Set(this._jobs().map(job => job.id));
+    const load = id => active.filter(job => (job.runningHubKeyId || legacyId) === id).length;
+    const pending = id => [...this.preparingKeys.values()].filter(keyId => keyId === id).length + [...this.previews.values()].filter(preview => preview.runningHubKeyId === id && Date.parse(preview.expiresAt) > Date.now() && !submitted.has(preview.jobId)).length;
+    const selected = available.sort((a, b) => load(a.id) - load(b.id) || pending(a.id) - pending(b.id))[0].id;
+    if (preparationId) this.preparingKeys.set(preparationId, selected);
+    return selected;
+  }
   _operation(operationId, previewId) {
     const job = this._jobs().find(job => job.operationId === operationId);
     if (job && job.snapshot.id !== previewId) throw error('operationId 已用于不同预览', 409);
@@ -197,7 +229,7 @@ export class GenerationService {
     // 之前这里直接 await 抛错，被 /api/state 的 catch 塞进 codex.message，设置页就把 DPAPI 报错显示在
     // “Codex · 当前会话生图”标题下，页面只剩 runninghub.configured=false，看起来像“没配过密钥”。
     let runninghub = { configured: false };
-    try { runninghub = { configured: Boolean(await this.getRunningHubKey()) }; }
+    try { runninghub = await this.runningHubState(); }
     catch (error) { runninghub = { configured: false, error: error.message }; }
     return { codex, runninghub };
   }
@@ -208,17 +240,28 @@ export class GenerationService {
   // 账号并发上限：RunningHub 官方 `GET /openapi/v2/queue/status` 返回该 Key 的最大并发数。
   // 该接口在官方文档里标注「开发中」，所以读取失败只当作「读不到」，不影响手动设置与提交。
   async queueStatus() {
-    const value = await this._api('queue/status', undefined, { method: 'GET' });
-    const data = value?.data || {};
-    const limit = Number(data.concurrentLimit);
-    return { apiKeyType: typeof data.apiKeyType === 'string' ? data.apiKeyType : null,
-      concurrentLimit: Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : null,
-      runningCount: Number(data.runningCount) || 0, queuedCount: Number(data.queuedCount) || 0,
-      totalCurrentTasks: Number(data.totalCurrentTasks) || 0, fetchedAt: now() };
+    const keys = (await this.runningHubKeys()).filter(key => key.enabled);
+    if (!keys.length) throw error('未配置 RunningHub API Key', 409);
+    const accounts = [];
+    for (const key of keys) {
+      const value = await this._api('queue/status', undefined, { method: 'GET', keyId: key.id });
+      const data = value?.data || {}, limit = Number(data.concurrentLimit);
+      accounts.push({ apiKeyType: typeof data.apiKeyType === 'string' ? data.apiKeyType : null,
+        concurrentLimit: Number.isFinite(limit) && limit > 0 ? Math.min(VIDEO_CONCURRENCY_PER_KEY, Math.floor(limit)) : VIDEO_CONCURRENCY_PER_KEY,
+        runningCount: Number(data.runningCount) || 0, queuedCount: Number(data.queuedCount) || 0,
+        totalCurrentTasks: Number(data.totalCurrentTasks) || 0 });
+    }
+    return { apiKeyType: accounts.length === 1 ? accounts[0].apiKeyType : '多 Key',
+      ...Object.fromEntries(['concurrentLimit', 'runningCount', 'queuedCount', 'totalCurrentTasks'].map(field => [field, accounts.reduce((sum, account) => sum + account[field], 0)])), fetchedAt: now() };
   }
-  async _api(endpoint, body, { form = false, method = 'POST' } = {}) {
-    const key = await this.getRunningHubKey();
+  async _api(endpoint, body, { form = false, method = 'POST', keyId } = {}) {
+    const keys = await this.runningHubKeys();
+    const entry = keyId ? keys.find(key => key.id === keyId) : endpoint === 'query' ? keys[0] : keys.find(key => key.enabled);
+    const key = entry?.key;
+    if (keyId && !key) throw error('本任务使用的 RunningHub Key 已移除，请恢复该 Key 后续查。', 409);
     if (!key) throw error('未配置 RunningHub API Key', 409);
+    if (endpoint.startsWith('run/') && !entry.enabled) throw error('此 RunningHub Key 已停用，未提交新任务。', 409, 'RUNNINGHUB_KEY_DISABLED');
+    const redact = value => keys.reduce((text, entry) => text.split(entry.key).join('[REDACTED]'), value);
     let response;
     try {
       response = await this.fetchImpl(endpoint.startsWith('/') ? `https://www.runninghub.ai${endpoint}` : `${BASE}/${endpoint}`, {
@@ -226,16 +269,20 @@ export class GenerationService {
         body: method === 'GET' ? undefined : (form ? body : JSON.stringify(endpoint === '/api/openapi/getJsonApiFormat' ? { ...body, apiKey: key } : body)), signal: AbortSignal.timeout(60000),
       });
       if (!response.ok) throw new Error(`RunningHub HTTP ${response.status}`);
-      const value = JSON.parse(JSON.stringify(await response.json()).split(key).join('[REDACTED]'));
-      if (isValidationRejection(value)) throw error(value.message || JSON.stringify(value.promptTips || value), 502, 'PROVIDER_VALIDATION_REJECTED');
+      const value = JSON.parse(redact(JSON.stringify(await response.json())));
+      if (endpoint.startsWith('run/') && !value.taskId && !value.data?.taskId &&
+          (value.errorMessage === queueRefusal || value.message === queueRefusal)) {
+        throw error(queueRefusal, 502, 'PROVIDER_CONCURRENCY_REJECTED');
+      }
+      if (isValidationRejection(value)) throw error(value.message || value.errorMessage || JSON.stringify(value.promptTips || value), 502, 'PROVIDER_VALIDATION_REJECTED');
       // 421 = 该 Key 的并发额度已满，RunningHub 直接拒绝、不会创建任务；单独标出来，方便队列稍后重试。
       const uploadSuccess = endpoint === 'media/upload/binary' && Number(value.code) === 200;
       if (value.code !== undefined && value.code !== 0 && value.code !== '0' && !uploadSuccess) {
         const rejected = Number(value.code) === 421 || Number(value.errorCode) === 421;
         throw error(value.message || `RunningHub code ${value.code}`, 502, rejected ? 'PROVIDER_CONCURRENCY_REJECTED' : undefined);
       }
-      return JSON.parse(JSON.stringify(value).split(key).join('[REDACTED]'));
-    } catch (reason) { throw error(String(reason.message).split(key).join('[REDACTED]'), 502, reason.code); }
+      return value;
+    } catch (reason) { throw error(redact(String(reason.message)), 502, reason.code); }
   }
   async videoReferenceWorkflow() {
     const response = await this._api('/api/openapi/getJsonApiFormat', { workflowId: VIDEO_REFERENCE_WORKFLOW });
@@ -244,6 +291,16 @@ export class GenerationService {
     try { workflow = typeof prompt === 'string' ? JSON.parse(prompt) : prompt; } catch {}
     if (!workflow || typeof workflow !== 'object' || Array.isArray(workflow)) throw error('工作流接口没有返回有效节点结构', 502);
     return { workflowId: VIDEO_REFERENCE_WORKFLOW, workflow };
+  }
+  async videoWorkflowInfo(mode) {
+    if (typeof mode !== 'string' || !Object.hasOwn(VIDEO_PROFILES, mode)) throw error('仅支持多参考或首尾帧视频模式', 400);
+    const workflowId = VIDEO_PROFILES[mode].workflowId;
+    const response = await this._api('/api/openapi/getJsonApiFormat', { workflowId });
+    const prompt = response.data?.prompt;
+    let workflow;
+    try { workflow = typeof prompt === 'string' ? JSON.parse(prompt) : prompt; } catch {}
+    if (!workflow || typeof workflow !== 'object' || Array.isArray(workflow)) throw error('工作流接口没有返回有效节点结构', 502);
+    return { workflowId, workflow };
   }
   async submitVideoReference({ content, filename, operationId, outputs = ['mixed'] }) {
     if (typeof operationId !== 'string' || !/^[\w-]{8,120}$/.test(operationId)) throw error('请提供唯一操作标识');
@@ -260,17 +317,20 @@ export class GenerationService {
     };
     const existing = duplicate();
     if (existing) return existing;
-    if (!await this.getRunningHubKey()) throw error('未配置 RunningHub API Key', 409);
-    const afterAuth = duplicate();
-    if (afterAuth) return afterAuth;
-    const id = randomUUID(), sourceFile = `video-references/${id}/source.mp4`;
-    let job = this.store.createJob({ id, projectId: null, entityId: null, kind: 'video', purpose: 'video_reference', singleVideo: true,
-      operationId, status: 'preparing', snapshot: { id, hash, workflowId: VIDEO_REFERENCE_WORKFLOW, source: { file: sourceFile, filename: basename(filename), sha256: sourceHash, size: content.length }, outputs }, outputs: [] });
+    const id = randomUUID(), runningHubKeyId = await this._videoKey(undefined, id);
+    const sourceFile = `video-references/${id}/source.mp4`;
+    let job;
+    try {
+      const afterAuth = duplicate();
+      if (afterAuth) return afterAuth;
+      job = this.store.createJob({ id, projectId: null, entityId: null, kind: 'video', purpose: 'video_reference', singleVideo: true,
+        operationId, runningHubKeyId, status: 'preparing', snapshot: { id, hash, workflowId: VIDEO_REFERENCE_WORKFLOW, source: { file: sourceFile, filename: basename(filename), sha256: sourceHash, size: content.length }, outputs }, outputs: [] });
+    } finally { this.preparingKeys.delete(id); }
     try {
       await mkdir(dirname(resolve(this.dataDir, sourceFile)), { recursive: true });
       await writeFile(resolve(this.dataDir, sourceFile), content, { flag: 'wx' });
       const form = new FormData(); form.append('file', new Blob([content], { type: 'video/mp4' }), 'source.mp4');
-      const uploaded = await this._api('media/upload/binary', form, { form: true });
+      const uploaded = await this._api('media/upload/binary', form, { form: true, keyId: runningHubKeyId });
       const fileName = uploaded.data?.filename || uploaded.data?.fileName;
       if (typeof fileName !== 'string' || !fileName) throw error('上传响应缺少文件标识', 502);
       const request = { addMetadata: true, instanceType: DEFAULT_INSTANCE_TYPE, usePersonalQueue: false,
@@ -278,7 +338,7 @@ export class GenerationService {
       job = this.store.updateJob(id, { snapshot: { ...job.snapshot, request } });
       await atomicJson(resolve(this.dataDir, 'video-references', id, 'request.json'), request);
       this.store.updateJob(id, { status: 'submitting' });
-      const response = await this._api(`run/workflow/${VIDEO_REFERENCE_WORKFLOW}`, request);
+      const response = await this._api(`run/workflow/${VIDEO_REFERENCE_WORKFLOW}`, request, { keyId: runningHubKeyId });
       if (response.taskId) this.store.updateJob(id, { taskId: String(response.taskId), submission: response });
       this._checkResponse(response);
       if (!response.taskId) throw error('提交响应缺少 taskId；不能安全重提', 502);
@@ -286,7 +346,7 @@ export class GenerationService {
       if (response.status === 'SUCCESS') await this._download(id, response); else this._schedule(id);
     } catch (reason) {
       const saved = this.store.getJob(id);
-      const rejected = ['PROVIDER_VALIDATION_REJECTED', 'PROVIDER_CONCURRENCY_REJECTED'].includes(reason.code);
+      const rejected = ['PROVIDER_VALIDATION_REJECTED', 'PROVIDER_CONCURRENCY_REJECTED', 'RUNNINGHUB_KEY_DISABLED'].includes(reason.code);
       const status = saved.taskId ? ((saved.providerResult?.status || saved.submission?.status) === 'FAILED' ? 'failed' : 'query_failed')
         : saved.status === 'submitting' && !rejected ? 'submission_unknown' : 'failed';
       this.store.updateJob(id, { status, error: reason.message, errorCode: reason.code || null });
@@ -294,7 +354,7 @@ export class GenerationService {
     return this.store.getJob(id);
   }
   async prepare(input) {
-    const configuredKey = await this.getRunningHubKey();
+    const configuredKey = (await this.runningHubKeys()).map(entry => entry.key);
     assertNoCredentials(input, configuredKey);
     const project = this.store.getProject(input.projectId);
     const entity = this.store.getEntity(project.id, input.entityId);
@@ -306,6 +366,7 @@ export class GenerationService {
       const problem = storyboardProblem(project, entity.data.shotIds, entity.id);
       if (problem) throw error(problem, 409);
       if (kind === 'prompt') throw error('故事板只支持图片与视频任务。');
+      if (kind === 'image' && entity.data.shotSegments) throw error('合并故事板请按段用单镜图拼四宫格。');
       if (videoConfig !== undefined && (!videoConfig || typeof videoConfig !== 'object' || Array.isArray(videoConfig))) throw error('视频配置必须是 JSON 对象。');
       videoConfig = { duration: String(storyboardDuration(project, entity)), aspectRatio: VIDEO_ASPECT_RATIOS.find(ratio => ratio.split(' ')[0] === project.aspectRatio?.split(' ')[0]) || DEFAULT_VIDEO_CONFIG.aspectRatio, ...clone(videoConfig || {}) };
     }
@@ -351,12 +412,13 @@ export class GenerationService {
         const speakers = storyboardSpeakingCharacters(project, entity);
         if (speakers.length > 3) preview.blockers.push('本组超过3个说话角色，请按音频上限重新分组后生成；不会自动忽略角色音色。');
         const audio = storyboardAudio(entity);
+        const includeAudio = videoConfig.includeAudio !== false;
         preview.storyboardAudioId = audio?.id || null;
-        if (audio) {
+        if (includeAudio && audio) {
           const audioReferences = references.filter(ref => ref.kind === 'audio');
           const bindings = (videoConfig.referenceBindings || []).filter(binding => binding.fieldName === 'audio');
           if (audioReferences.length !== 1 || audioReferences[0].mediaId !== audio.id || bindings.length !== 1 || bindings[0].mediaId !== audio.id || bindings[0].nodeId !== '144') preview.blockers.push('本组已采用的完整对白音轨必须作为唯一音频，并仅绑定到 144.audio（Audio 1）。');
-        } else for (const speaker of speakers) {
+        } else if (includeAudio) for (const speaker of speakers) {
           const voice = speaker.media.find(media => media.kind === 'audio' && media.id === (speaker.adoptedMediaIds?.audio || speaker.adoptedMediaId));
           if (voice && !references.some(ref => ref.mediaId === voice.id)) preview.blockers.push(`说话角色“${speaker.name}”的已采用音色未引用，请补齐音频参考。`);
         }
@@ -368,10 +430,23 @@ export class GenerationService {
           const bindings = (videoConfig.referenceBindings || []).filter(binding => binding.mediaId === image.id);
           if (bindings.length !== 1 || bindings[0].nodeId !== '141' || bindings[0].fieldName !== 'image') preview.blockers.push('故事板图必须只绑定到参考图1（141.image），与四格顺序提示词保持一致。');
         }
+        if (entity.data.shotSegments) {
+          if (image && storyboardSegmentIndex(entity, image) !== 0) preview.blockers.push('请采用第1张四宫格作为合并故事板封面。');
+          for (const [index, nodeId] of ['141', '142', '143', '161'].slice(0, entity.data.shotSegments.length).entries()) {
+            const binding = (videoConfig.referenceBindings || []).find(item => item.nodeId === nodeId && item.fieldName === 'image');
+            const plate = entity.media.find(media => media.id === binding?.mediaId);
+            if (storyboardSegmentIndex(entity, plate) !== index || !references.some(ref => ref.mediaId === plate.id)) {
+              preview.blockers.push(`请把合并故事板的第${index + 1}张四宫格绑定到参考图${index + 1}（${nodeId}.image）。`);
+            }
+          }
+        }
         if (references.some(ref => ref.entityId === entity.id && ref.kind === 'audio' && ref.mediaId !== audio?.id)) preview.blockers.push('组内音频必须先采用为本组音频；不能引用其他候选音频。');
       }
     }
-    if (kind === 'video') await this._prepareVideo(preview, videoConfig);
+    if (kind === 'video') {
+      try { await this._prepareVideo(preview, videoConfig); }
+      finally { this.preparingKeys.delete(preview.id); }
+    }
     else {
       preview.deliveryDirectory = resolve(this.dataDir, 'projects', project.id, 'staging', preview.jobId);
       preview.agentInstructions = kind === 'prompt'
@@ -390,12 +465,16 @@ export class GenerationService {
     config.mode = profile.mode;
     if (profile.mode === 'frames') config.frameBindings = { first: null, last: null, ...(clone(supplied?.frameBindings) || {}) };
     preview.config = config;
+    if (Object.hasOwn(config, 'includeAudio') && typeof config.includeAudio !== 'boolean') blockers.push('includeAudio 必须是布尔值。');
     if (!Object.values(VIDEO_PROFILES).some(item => item.workflowId === config.workflowId)) blockers.push('只映射已核对的 H3 工作流 ID（多参考 / 首尾帧）。');
     if (!Array.isArray(config.nodeInfoList)) { blockers.push('nodeInfoList 必须是数组。'); return; }
     const nodes = config.nodeInfoList;
     if (nodes.some(n => !n || typeof n.nodeId !== 'string' || typeof n.fieldName !== 'string' || typeof n.fieldValue !== 'string')) {
       blockers.push('每个节点必须包含字符串 nodeId、fieldName、fieldValue。'); return;
     }
+    if (config.includeAudio === false && (preview.references.some(ref => ref.kind === 'audio')
+      || (Array.isArray(config.referenceBindings) && config.referenceBindings.some(binding => binding.fieldName === 'audio'))
+      || nodes.some(n => n.fieldName === 'audio' && n.fieldValue !== 'None'))) blockers.push('本次已关闭音频输入；请移除音频参考和绑定，并将音频槽设为 None。');
     // LoRA 两档都有自己的节点号（多参考 159、首尾帧 175），所以按字段名识别，不写死节点号。
     const loraName = nodes.find(n => n.fieldName === 'lora_name');
     const loraStrength = nodes.find(n => n.fieldName === 'strength_model');
@@ -419,7 +498,7 @@ export class GenerationService {
       blockers.push(`视频时长须为 ${limits.min}–${limits.max} 秒的整数（按该工作流作者标注的范围校验；供应商是否支持以实际返回为准）。`);
     } else {
       config.duration = String(Number(duration));
-      set('186', 'value', config.duration); set('135', 'value', config.duration);
+      set('186', 'value', config.duration); set('200', 'value', config.duration);
     }
     // 多参考档的比例节点必须有合法选项；即使导出选「保留原尺寸」也要拒绝无效比例，
     // 否则这个值会原样进入工作流配置。首尾帧档没有比例节点，输出比例跟随首帧。
@@ -481,7 +560,8 @@ export class GenerationService {
       set(pixelNodeId, 'value', config.pixels);
     }
     catch (reason) { preview.output = null; blockers.push(reason.message); }
-    const hasKey = Boolean(await this.getRunningHubKey());
+    const hasKey = (await this.runningHubKeys()).length > 0;
+    if (hasKey) preview.runningHubKeyId = await this._videoKey(undefined, preview.id);
     if (!hasKey) blockers.push('未配置 RunningHub API Key：所选参考素材不会上传，绑定槽位保持待上传状态。');
     // Upload is preparation only; the paid run endpoint is never used by prepare.
     if (hasKey && !blockers.length) {
@@ -493,7 +573,7 @@ export class GenerationService {
             const path = await safeFile(this.dataDir, ref.file), content = await readFile(path);
             if (sha(content) !== ref.sha256) throw error('参考文件在上传前发生变化，请重新准备', 409);
             const form = new FormData(); form.append('file', new Blob([content], { type: ref.mime || 'application/octet-stream' }), basename(ref.file));
-            const response = await this._api('media/upload/binary', form, { form: true });
+            const response = await this._api('media/upload/binary', form, { form: true, keyId: preview.runningHubKeyId });
             const fileName = response.data?.filename || response.data?.fileName;
             if (typeof fileName !== 'string' || !fileName) throw error('上传响应缺少文件标识 data.filename / data.fileName', 502);
             uploads.set(ref.mediaId, fileName);
@@ -560,7 +640,7 @@ export class GenerationService {
       const capability = await this.inspectCodexImpl({ codexPath: this.codexPath, cwd: this.appRoot });
       if (!capability.available || !capability.loggedIn) throw error(capability.message, 409);
     }
-    if (preview.kind === 'video' && !await this.getRunningHubKey()) throw error('未配置 RunningHub API Key', 409);
+    if (preview.kind === 'video') await this._videoKey(preview.runningHubKeyId);
     const afterAuthentication = this._operation(operationId, previewId);
     if (afterAuthentication) return afterAuthentication;
     this._assertVersionsFresh(preview);
@@ -579,7 +659,8 @@ export class GenerationService {
     try { this.store.getJob(id); throw error('此预览已经提交；重新生成请先重新预览。', 409); } catch (reason) { if (reason.status !== 404) throw reason; }
     let job = { id, projectId: preview.projectId, entityId: preview.entityId, kind: preview.kind,
       status: preview.kind === 'video' ? 'preparing' : 'awaiting_delivery', operationId, mode,
-      createdAt: now(), updatedAt: now(), snapshot: clone(preview), outputs: [], log: [], singleVideo: preview.kind === 'video' };
+      createdAt: now(), updatedAt: now(), snapshot: clone(preview), outputs: [], log: [], singleVideo: preview.kind === 'video',
+      ...(preview.kind === 'video' ? { runningHubKeyId: preview.runningHubKeyId } : {}) };
     if (preview.kind !== 'video') {
       job.deliveryDirectory = preview.deliveryDirectory;
       job.instruction = preview.agentInstructions;
@@ -590,7 +671,7 @@ export class GenerationService {
       if (preview.kind === 'video') {
         await atomicJson(resolve(this.dataDir, 'projects', preview.projectId, 'jobs', id, 'request.json'), preview.request);
         this.store.updateJob(id, { status: 'submitting', updatedAt: now() });
-        const response = await this._api(`run/ai-app/${preview.config.workflowId}`, preview.request);
+        const response = await this._api(`run/ai-app/${preview.config.workflowId}`, preview.request, { keyId: job.runningHubKeyId });
         if (response.taskId) this.store.updateJob(id, { taskId: String(response.taskId), submission: response, updatedAt: now() });
         this._checkResponse(response);
         if (!response.taskId) throw error('提交响应缺少 taskId；不能安全重提', 502);
@@ -609,7 +690,7 @@ export class GenerationService {
         status = reason.code === 'NATIVE_RESOLUTION_MISMATCH' || (saved.providerResult?.status || saved.submission?.status) === 'FAILED' ? 'failed' : 'query_failed';
       } else if (saved.kind === 'video' && saved.status === 'submitting') {
         // 服务端明确拒绝（节点校验不通过 / 并发额度已满）时远端没有任务，可以安全重发，不算「提交结果不明」。
-        status = ['PROVIDER_VALIDATION_REJECTED', 'PROVIDER_CONCURRENCY_REJECTED'].includes(reason.code) ? 'failed' : 'submission_unknown';
+        status = ['PROVIDER_VALIDATION_REJECTED', 'PROVIDER_CONCURRENCY_REJECTED', 'RUNNINGHUB_KEY_DISABLED'].includes(reason.code) ? 'failed' : 'submission_unknown';
       }
       const extra = reason.code === 'PROVIDER_CONCURRENCY_REJECTED' ? { manualResolution: 'provider_concurrency_rejected', error: `${reason.message}（远端没有创建任务；可稍后在并发额度空闲时重试）` } : { error: reason.message };
       this.store.updateJob(id, { status, errorCode: reason.code || null, updatedAt: now(), ...extra });
@@ -636,7 +717,7 @@ export class GenerationService {
     try {
       const job = this.store.getJob(id);
       if (!job.taskId) throw error('没有 taskId，不能查询或安全重提', 409);
-      const response = await this._api('query', { taskId: job.taskId });
+      const response = await this._api('query', { taskId: job.taskId }, { keyId: job.runningHubKeyId });
       this.store.updateJob(id, { providerResult: response, usage: response.usage, updatedAt: now() });
       this._checkResponse(response);
       if (response.status === 'SUCCESS') await this._download(id, response);
@@ -821,8 +902,20 @@ export class GenerationService {
       this.store.updateJob(job.id, { status: 'ready', outputs: [{ kind: 'text', text }], updatedAt: now() });
     } catch (reason) { if (!this.closed) this.store.updateJob(job.id, { status: 'failed', error: reason.message, updatedAt: now() }); }
   }
+  _reconcileRefusal(job) {
+    if (job.kind !== 'video' || job.status !== 'submission_unknown' || job.taskId || job.outputs?.length) return null;
+    if (job.error === queueRefusal) {
+      return this.store.updateJob(job.id, {status:'failed', errorCode:'PROVIDER_CONCURRENCY_REJECTED', manualResolution:'provider_concurrency_rejected', updatedAt:now()});
+    }
+    if (isValidationRejection({message:job.error})) {
+      return this.store.updateJob(job.id, {status:'failed', manualResolution:'provider_validation_rejected', recoveryNote:'服务端明确拒绝节点校验且没有执行输出；保留原失败记录，未重新提交。'});
+    }
+    return null;
+  }
   async retry(id) {
     const job = this.store.getJob(id);
+    const refused = this._reconcileRefusal(job);
+    if (refused) return refused;
     if (job.kind === 'image') { await this.refresh(job.projectId); return this.store.getJob(id); }
     if (job.kind !== 'video' || !job.taskId) throw error('此任务不能安全重试提交；请检查服务端任务记录，明确后新建操作。', 409);
     if (job.status === 'ready') return job;
@@ -839,10 +932,7 @@ export class GenerationService {
         if (job.kind === 'prompt' && job.status === 'running') this.store.updateJob(job.id, { status: 'interrupted', error: '本机服务重启，CLI 任务需检查交付文件。', updatedAt: now() });
         continue;
       }
-      if (job.kind === 'video' && job.status === 'submission_unknown' && !job.taskId && isValidationRejection({message:job.error})) {
-        this.store.updateJob(job.id, {status:'failed', manualResolution:'provider_validation_rejected', recoveryNote:'服务端明确拒绝节点校验且没有执行输出；保留原失败记录，未重新提交。'});
-        continue;
-      }
+      if (this._reconcileRefusal(job)) continue;
       if (['ready', 'failed', 'query_failed', 'submission_unknown'].includes(job.status)) continue;
       if (job.taskId) this._schedule(job.id);
       else this.store.updateJob(job.id, { status: job.status === 'preparing' ? 'failed' : 'submission_unknown', error: '服务重启且未保存 taskId；不会自动重提收费请求。', updatedAt: now() });

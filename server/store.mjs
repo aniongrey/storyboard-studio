@@ -10,9 +10,39 @@ const now = () => new Date().toISOString();
 const makeId = prefix => `${prefix}_${randomUUID()}`;
 const fail = (message, status = 400, extra = {}) => { throw Object.assign(new Error(message), { status, ...extra }); };
 const entities = project => [...project.assets, ...project.shots, ...(project.storyboards || [])];
-const mergedHistory = project => (project.shotMergeArchives || []).flatMap(archive => [...archive.shots, ...archive.storyboards]);
+const mergedHistory = project => [
+  ...(project.shotMergeArchives || []).flatMap(archive => [...archive.shots, ...archive.storyboards]),
+  ...(project.contentArchives || []).flatMap(archive => [...archive.assets, ...archive.shots, ...archive.storyboards]),
+];
+const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+function projectSummary(project) {
+  const { id, title, aspectRatio, style, targetDuration, episodes, episodeNames, issues, storyScenes, versions = [], source, assets, shots } = project;
+  const { text, ...sourceMetadata } = source;
+  return { id, title, aspectRatio, style, targetDuration, episodes, episodeNames, issues, storySceneCount: storyScenes.length,
+    source: sourceMetadata, versions: versions.slice(-1),
+    assets: assets.map(({ id, type }) => ({ id, type })),
+    shots: shots.map(({ id, type, data: { episodeNumber, duration } }) => ({ id, type, data: { episodeNumber, duration } })) };
+}
+function validateShotData(project, data) {
+  if (!Number.isFinite(data.duration) || data.duration < 0) fail('镜头时长必须是非负数。');
+  if (!project.episodes.includes(data.episodeNumber)) fail('请选择本作品已有的集数。');
+  for (const [field, type] of [['characterIds', 'character'], ['locationIds', 'location'], ['propIds', 'prop']]) {
+    if (field === 'propIds' && data[field] === undefined) continue;
+    if (!Array.isArray(data[field]) || data[field].some(value => !project.assets.some(asset => asset.id === value && asset.type === type))) fail(`${field} 含未知引用。`);
+  }
+  for (const field of ['action', 'shotSize', 'composition', 'camera', 'dialogue', 'mood', 'transition']) {
+    if (data[field] !== undefined && typeof data[field] !== 'string') fail(`${field} 必须是文本。`);
+  }
+  if (data.sceneId && !project.storyScenes.some(scene => scene.id === data.sceneId)) fail('未知剧情场引用。');
+}
+function validateStoryboardText(data) {
+  if (Object.keys(data).some(key => !['shotIds', 'shotSegments', 'excludedShotIds', 'imageRequirements', 'videoRequirements', 'finalPrompt'].includes(key))) fail('故事板只保存镜头引用、额外生成要求与最终提示词；剧情请编辑原镜头。');
+  if (data.finalPrompt !== undefined && (typeof data.finalPrompt !== 'string' || data.finalPrompt.length > 150000)) fail('最终提示词必须是不超过 150000 字的文本。');
+  for (const key of ['imageRequirements', 'videoRequirements']) if (typeof data[key] !== 'string' || data[key].length > 20000) fail('额外生成要求必须是不超过 20000 字的文本。');
+}
 // 账号并发上限：本机同时允许几个付费视频任务在跑。默认 1（首版行为），上限 32 防止手滑写大。
 export const MAX_VIDEO_CONCURRENCY = 32;
+export const VIDEO_CONCURRENCY_PER_KEY = 3;
 export const DEFAULT_VIDEO_CONCURRENCY = 1;
 const normalizeConcurrency = value => Number.isInteger(value) && value >= 1 && value <= MAX_VIDEO_CONCURRENCY ? value : DEFAULT_VIDEO_CONCURRENCY;
 const ACTIVE_VIDEO_STATES = ['preparing', 'submitting', 'queued', 'running', 'downloading', 'query_failed', 'submission_unknown'];
@@ -89,16 +119,19 @@ export class StudioStore {
     return entity;
   }
 
-  state(projectId) {
+  state(projectId, { summary = false } = {}) {
     this.read();
     const active = projectId || this.document.activeProjectId;
+    const project = active ? this.project(active) : null;
+    const jobs = this.document.jobs.filter(job => !job.projectId || !active || job.projectId === active);
     return copy({
-      promptPreferences: copy(this.document.promptPreferences || {}),
+      promptPreferences: this.document.promptPreferences || {},
       settings: this.settings(),
       projects: this.document.projects.map(({ id, title }) => ({ id, title })),
-      project: active ? this.project(active) : null,
-      jobs: this.document.jobs.filter(job => !job.projectId || !active || job.projectId === active),
-      autoRuns: this.document.autoRuns.filter(run => !active || run.projectId === active).slice(-AUTO_RUN_HISTORY),
+      project: summary && project ? projectSummary(project) : project,
+      jobs: summary ? [] : jobs,
+      autoRuns: summary ? [] : this.document.autoRuns.filter(run => !active || run.projectId === active).slice(-AUTO_RUN_HISTORY),
+      ...(summary ? { workspaceSummary: true, jobCount: jobs.length } : {}),
     });
   }
 
@@ -185,9 +218,14 @@ export class StudioStore {
     });
   }
 
-  selectProject(projectId) {
+  selectProject(projectId, { returnProject = true } = {}) {
+    if (projectId == null) fail('作品不存在。', 404);
     this.project(projectId);
-    return this.change(() => { this.document.activeProjectId = projectId; return this.project(projectId); });
+    return this.change(() => {
+      const project = this.project(projectId);
+      this.document.activeProjectId = project.id;
+      return returnProject ? project : { id: project.id };
+    });
   }
 
   addEpisode(projectId, number, name = '') {
@@ -242,6 +280,40 @@ export class StudioStore {
       this.document.autoRuns = this.document.autoRuns.filter(run => !runs.includes(run) || run.items.length);
       project.summaryDuration = project.shots.reduce((sum, shot) => sum + shot.data.duration, 0);
       project.updatedAt = now();
+      return { project, archive };
+    });
+  }
+
+  retainCharacters(projectId, { baseVersion, baseUpdatedAt } = {}) {
+    return this.change(() => {
+      const project = this.project(projectId);
+      if (baseVersion !== project.versions.at(-1).id || baseUpdatedAt !== project.updatedAt) fail('作品已有更新，请刷新后核对再清理。', 409, { code: 'VERSION_CONFLICT' });
+      const characters = project.assets.filter(asset => asset.type === 'character');
+      const characterIds = new Set(characters.map(asset => asset.id));
+      const jobs = this.document.jobs.filter(job => job.projectId === projectId && !characterIds.has(job.entityId));
+      const isPassive = job => job.kind === 'image' && job.status === 'awaiting_delivery' && !job.taskId;
+      if (jobs.some(job => !isPassive(job) && !['ready', 'failed', 'delivery_invalid', 'interrupted', 'cancelled'].includes(job.status))) fail('作品还有未结束或状态不明的任务，未清理。', 409);
+      const runs = this.document.autoRuns.filter(run => run.projectId === projectId);
+      if (runs.some(run => !['completed', 'cancelled'].includes(run.status))) fail('作品还有未结束的自动队列，未清理。', 409);
+      const at = now();
+      const archive = { id: makeId('contentarchive'), at, assets: copy(project.assets.filter(asset => asset.type !== 'character')), jobs: copy(jobs), autoRuns: copy(runs) };
+      for (const field of ['shots', 'storyboards', 'storyScenes', 'source', 'appendedSources', 'sourceAnnotations', 'episodes', 'episodeNames', 'issues', 'style', 'targetDuration', 'agentInstructions']) archive[field] = copy(project[field]);
+      (project.contentArchives ??= []).push(archive);
+      project.assets = characters;
+      for (const field of ['shots', 'storyboards', 'storyScenes', 'appendedSources', 'issues']) project[field] = [];
+      project.sourceAnnotations = {};
+      project.episodeNames = {};
+      project.episodes = [1];
+      project.source = { filename: '空白.md', text: '', hash: createHash('sha256').update('').digest('hex').toUpperCase(), importedAt: at, parserVersion: project.source.parserVersion };
+      project.style = '';
+      project.targetDuration = '';
+      project.agentInstructions = null;
+      project.summaryDuration = 0;
+      project.updatedAt = at;
+      project.versions.push({ id: makeId('projectrev'), at, title: project.title, style: project.style, aspectRatio: project.aspectRatio, targetDuration: project.targetDuration });
+      const removedJobIds = new Set(jobs.map(job => job.id));
+      this.document.jobs = this.document.jobs.filter(job => !removedJobIds.has(job.id));
+      this.document.autoRuns = this.document.autoRuns.filter(run => run.projectId !== projectId);
       return { project, archive };
     });
   }
@@ -320,7 +392,7 @@ export class StudioStore {
     });
   }
 
-  appendMarkdown(projectId, text, filename, { episodeNumber = 1 } = {}) {
+  appendMarkdown(projectId, text, filename, { episodeNumber = 1, beforeShotId, baseVersion } = {}) {
     if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > 2 * 1024 * 1024) fail('请提供不超过 2 MB 的 Markdown 文本。');
     if (typeof filename !== 'string' || !filename.toLowerCase().endsWith('.md')) fail('请选择 .md 文件。');
     const agentInstructions = { file: 'AGENTS.md', text: readFileSync(new URL('../AGENTS.md', import.meta.url), 'utf8') };
@@ -334,7 +406,9 @@ export class StudioStore {
         return project;
       }
       const incoming = parseMarkdown(text, filename);
-      if (!incoming.shots.length) fail('追加内容必须包含镜头。');
+      const beforeShot = beforeShotId === undefined ? null : project.shots.find(shot => shot.id === beforeShotId && shot.data.episodeNumber === episodeNumber);
+      if (beforeShotId !== undefined && (!beforeShot || beforeShot.currentVersion !== baseVersion)) fail('插入位置已更新，请刷新后核对。', 409, { code: 'VERSION_CONFLICT' });
+      if (beforeShot && (!incoming.shots.length || incoming.storyScenes.length)) fail('插入现有场次时只接受镜头，不新增剧情场。');
       const assetMap = new Map(), addedAssets = [];
       for (const asset of incoming.assets) {
         const matches = [...project.assets, ...addedAssets].filter(existing => existing.type === asset.type && existing.name === asset.name);
@@ -352,7 +426,7 @@ export class StudioStore {
       const sceneIds = new Set(incoming.storyScenes.map(scene => scene.id));
       const sceneOrder = Math.max(-1, ...project.storyScenes.map(scene => scene.order)) + 1;
       incoming.storyScenes.forEach((scene, index) => { scene.order = sceneOrder + index; });
-      const shotOrder = Math.max(-1, ...project.shots.map(shot => shot.order)) + 1;
+      const shotOrder = beforeShot ? beforeShot.order : Math.max(-1, ...project.shots.map(shot => shot.order)) + 1;
       incoming.shots.forEach((shot, index) => {
         shot.data.episodeNumber = episodeNumber;
         if (shotCodes.has(shot.code)) fail(`新增镜头编号重复：${shot.code}。`, 409);
@@ -368,8 +442,16 @@ export class StudioStore {
         }
         const locationCodes = shot.code.split('-').slice(1).join('-').split('/');
         for (const code of locationCodes.filter(code => /^[A-Z]$/.test(code))) if (!incoming.assets.some(asset => asset.type === 'location' && asset.code === code)) fail(`镜头 ${shot.code} 缺少场景 ${code} 的定义。`);
+        if (beforeShot) shot.data.sceneId = beforeShot.data.sceneId;
         shot.order = shotOrder + index;
       });
+      if (beforeShot) {
+        for (const shot of project.shots) if (shot.order >= shotOrder) shot.order += incoming.shots.length;
+        const next = { ...project, shots: [...project.shots, ...incoming.shots] };
+        for (const board of project.storyboards) {
+          if (storyboardProblem(next, board.data.shotIds, board.id)) fail('插入会拆开现有故事板，未插入镜头。', 409);
+        }
+      }
       for (const entity of [...addedAssets, ...incoming.shots]) {
         entity.adoptedMediaIds = { image: null, video: null, audio: null };
         const revision = { id: makeId('rev'), at: now(), data: copy(entity.data), name: entity.name, code: entity.code, order: entity.order };
@@ -391,6 +473,7 @@ export class StudioStore {
       project.assets.push(...addedAssets);
       project.storyScenes.push(...incoming.storyScenes);
       project.shots.push(...incoming.shots);
+      if (beforeShot) project.shots.sort((a, b) => a.order - b.order);
       project.issues.push(...incoming.issues);
       project.summaryDuration = project.shots.reduce((sum, shot) => sum + shot.data.duration, 0);
       project.updatedAt = now();
@@ -462,7 +545,7 @@ export class StudioStore {
     if (!baseVersions || typeof baseVersions !== 'object' || Array.isArray(baseVersions)) fail('请提供原镜头与故事板的当前版本。');
     return this.change(() => {
       const project = this.project(projectId), board = this.entity(projectId, boardId);
-      if (board.type !== 'storyboard' || board.data.shotIds.length < 2 || board.data.shotIds.length > 4) fail('请选择包含2至4个连续镜头的故事板。');
+      if (board.type !== 'storyboard' || board.data.shotSegments || board.data.shotIds.length < 2 || board.data.shotIds.length > 4) fail('请选择包含2至4个连续镜头的四格故事板。');
       const problem = storyboardProblem(project, board.data.shotIds, board.id);
       if (problem) fail(problem, 409);
       if (board.currentVersion !== baseVersion) fail('故事板已有更新，未合并。', 409, { code: 'VERSION_CONFLICT' });
@@ -503,6 +586,184 @@ export class StudioStore {
     });
   }
 
+  mergeStoryboards(projectId, { boardIds, baseVersions, name, excludedShotIds = [], data = {} } = {}) {
+    if (!Array.isArray(boardIds) || boardIds.length < 2 || boardIds.length > 4
+      || new Set(boardIds).size !== boardIds.length || boardIds.some(id => typeof id !== 'string' || !id)) fail('请选择2至4组连续故事板。');
+    if (!isRecord(baseVersions)) fail('请提供原故事板的当前版本。');
+    if (name !== undefined && (typeof name !== 'string' || !name.trim())) fail('名称不能为空。');
+    if (!Array.isArray(excludedShotIds) || excludedShotIds.some(id => typeof id !== 'string' || !id)
+      || new Set(excludedShotIds).size !== excludedShotIds.length) fail('请提供不重复的独立镜头 ID。');
+    if (!isRecord(data) || ['shotIds', 'shotSegments', 'excludedShotIds'].some(key => Object.hasOwn(data, key))) fail('合并时只接受额外生成要求及最终提示词。');
+
+    return this.change(() => {
+      const project = this.project(projectId);
+      const orderByShotId = new Map(project.shots.map(shot => [shot.id, shot.order]));
+      const sourceBoards = boardIds.map(id => {
+        const board = project.storyboards.find(item => item.id === id);
+        if (!board) fail('原故事板不存在。', 404);
+        const ids = board.data.shotIds;
+        if (!board.data.shotSegments && ids.length > 4) fail('原故事板需要为四宫格或已合并的连续故事板。');
+        const problem = storyboardProblem(project, ids, id);
+        if (problem) fail(problem, 409);
+        return { board, ids: ids.toSorted((a, b) => orderByShotId.get(a) - orderByShotId.get(b)) };
+      }).sort((a, b) => orderByShotId.get(a.ids[0]) - orderByShotId.get(b.ids[0]));
+      const oldBoards = sourceBoards.map(({ board }) => board);
+      const sourceSegments = sourceBoards.flatMap(({ board, ids }) => board.data.shotSegments || [ids]);
+      const shotIds = sourceSegments.flat();
+      const episodeNumber = project.shots.find(shot => shot.id === shotIds[0]).data.episodeNumber;
+      const episodePositions = new Map(project.shots.filter(shot => shot.data.episodeNumber === episodeNumber)
+        .sort((a, b) => a.order - b.order).map((shot, index) => [shot.id, index]));
+      const shotSegments = [];
+      const extending = shotIds.length > 4 && oldBoards.some(board => board.data.shotSegments);
+      for (const ids of sourceSegments) {
+        const previous = shotSegments.at(-1);
+        if (extending && previous && previous.length + ids.length <= 4
+          && episodePositions.get(previous.at(-1)) + 1 === episodePositions.get(ids[0])) previous.push(...ids);
+        else shotSegments.push([...ids]);
+      }
+      const first = episodePositions.get(shotIds[0]), last = episodePositions.get(shotIds.at(-1));
+      const inherited = oldBoards.flatMap(board => board.data.excludedShotIds || []).filter(id => {
+        const position = episodePositions.get(id);
+        return first < position && position < last;
+      });
+      const exclusions = [...new Set([...inherited, ...excludedShotIds])];
+      const involved = new Set([...shotIds, ...exclusions]);
+      const sourceShots = project.shots.filter(shot => involved.has(shot.id));
+      const checked = [...oldBoards, ...sourceShots.filter(shot => Object.hasOwn(baseVersions, shot.id))];
+      const outdated = checked.find(entity => baseVersions[entity.id] !== entity.currentVersion);
+      if (outdated) fail(`${outdated.code} 已更新，请刷新后重新核对。`, 409, { code: 'VERSION_CONFLICT', currentVersion: outdated.currentVersion });
+      const archiveIds = new Set(boardIds);
+      const remaining = project.storyboards.filter(board => !archiveIds.has(board.id));
+      if (exclusions.some(id => !remaining.some(board => board.data.shotIds.length === 1 && board.data.shotIds[0] === id))) fail('被跳过的镜头须保留在独立故事板中。', 409);
+      const problem = storyboardProblem({ ...project, storyboards: remaining }, shotIds, undefined, { shotSegments, excludedShotIds: exclusions });
+      if (problem) fail(problem, 409);
+
+      const oldMediaIds = new Set(oldBoards.flatMap(board => board.media.map(media => media.id)));
+      const jobs = this.document.jobs.filter(job => job.projectId === projectId && (archiveIds.has(job.entityId)
+        || Object.keys(job.snapshot?.dependencyVersions || {}).some(id => archiveIds.has(id))
+        || (job.snapshot?.references || []).some(ref => archiveIds.has(ref.entityId) || oldMediaIds.has(ref.mediaId))));
+      const isPassive = job => archiveIds.has(job.entityId) && job.kind === 'image' && job.status === 'awaiting_delivery' && !job.taskId;
+      if (jobs.some(job => !isPassive(job) && !['ready', 'failed', 'delivery_invalid', 'interrupted', 'cancelled'].includes(job.status))) fail('原故事板仍有未结束或状态不明的任务，未合并。', 409);
+      if (this.document.autoRuns.some(run => run.projectId === projectId && !['completed', 'cancelled'].includes(run.status) && run.items.some(item => archiveIds.has(item.entityId)))) fail('原故事板仍在自动队列中，未合并。', 409);
+
+      const nextData = { imageRequirements: '', videoRequirements: '', ...copy(data), shotIds, shotSegments,
+        ...(exclusions.length ? { excludedShotIds: exclusions } : {}) };
+      validateStoryboardText(nextData);
+      const at = now();
+      const { code, order } = oldBoards[0];
+      const title = name?.trim() || storyboardSummary(project, { data: nextData });
+      const revision = { id: makeId('rev'), at, data: copy(nextData), name: title, code, order };
+      const storyboard = { id: makeId('board'), type: 'storyboard', code, order, name: title, data: nextData,
+        currentVersion: revision.id, versions: [revision], media: [], adoptedMediaIds: { image: null, video: null, audio: null }, adoptedMediaId: null };
+      const archive = { id: makeId('storyboardmerge'), kind: 'storyboard-merge', at, episodeNumber, shots: [], storyboards: oldBoards,
+        issues: project.issues.filter(issue => archiveIds.has(issue.entityId)) };
+      (project.shotMergeArchives ??= []).push(archive);
+      for (const job of jobs.filter(isPassive)) Object.assign(job, { status: 'interrupted', updatedAt: at, error: '原故事板已归档，这份图片任务不再等待交付。' });
+      project.storyboards = [...remaining, storyboard].sort((a, b) => a.order - b.order);
+      project.issues = project.issues.filter(issue => !archiveIds.has(issue.entityId));
+      project.updatedAt = at;
+      return { archiveId: archive.id, storyboard };
+    });
+  }
+
+  replaceShots(projectId, { episodeNumber, baseVersions, shots, storyboards, removeShotIds = [], keepShotIds = [], splitStoryboardId } = {}) {
+    if (!Number.isSafeInteger(episodeNumber) || episodeNumber < 1) fail('请指定要替换的集数。');
+    if (!isRecord(baseVersions)) fail('请提供原镜头和故事板的当前版本。');
+    if (!Array.isArray(shots) || shots.some(shot => !isRecord(shot) || typeof shot.id !== 'string' || typeof shot.name !== 'string' || !shot.name.trim() || !isRecord(shot.data))) fail('请提供原镜头 ID、新名称与完整镜头数据。');
+    if (![removeShotIds, keepShotIds].every(ids => Array.isArray(ids) && ids.every(id => typeof id === 'string' && id.trim()))) fail('请提供要移除和保留的镜头 ID。');
+    if (!shots.length && !removeShotIds.length && !splitStoryboardId) fail('请选择要替换或移除的镜头。');
+    if (!Array.isArray(storyboards) || storyboards.some(board => !isRecord(board) || !Array.isArray(board.shotCodes) || board.shotCodes.length < 1 || board.shotCodes.length > 4 || typeof board.name !== 'string' || !board.name.trim() || !isRecord(board.data) || ['shotIds', 'shotSegments', 'excludedShotIds'].some(key => Object.hasOwn(board.data, key)))) fail('请提供新故事板名称和每组 1 至 4 个镜号。');
+    const byId = new Map(shots.map(shot => [shot.id, shot]));
+    const scopeIds = new Set([...byId.keys(), ...removeShotIds, ...keepShotIds]);
+    if (scopeIds.size !== shots.length + removeShotIds.length + keepShotIds.length) fail('替换、移除和保留的镜头 ID 不能重复。');
+    const removed = new Set(removeShotIds);
+    const kept = new Set(keepShotIds);
+
+    return this.change(() => {
+      const project = this.project(projectId);
+      if (!project.episodes.includes(episodeNumber)) fail('请选择本作品已有的集数。');
+      const ordered = project.shots.filter(shot => shot.data.episodeNumber === episodeNumber).sort((a, b) => a.order - b.order);
+      const first = ordered.findIndex(shot => scopeIds.has(shot.id));
+      const parent = splitStoryboardId && project.storyboards.find(board => board.id === splitStoryboardId);
+      if (splitStoryboardId && (!parent?.data.shotSegments || shots.length || removeShotIds.length
+        || JSON.stringify(keepShotIds) !== JSON.stringify(parent.data.shotIds)
+        || JSON.stringify(storyboards.map(board => board.shotCodes)) !== JSON.stringify(parent.data.shotSegments.map(ids => ids.map(id => ordered.find(shot => shot.id === id)?.code))))) fail('分段须完整保留原故事板的镜头与分组。', 409);
+      const scope = parent ? ordered.filter(shot => kept.has(shot.id)) : first < 0 ? [] : ordered.slice(first, first + scopeIds.size);
+      if (scope.length !== scopeIds.size || scope.some(shot => !scopeIds.has(shot.id))) fail('只能替换指定集内的一段连续镜头。', 409);
+      const oldBoards = parent ? [parent] : project.storyboards.filter(board => board.data.shotIds.some(id => scopeIds.has(id)));
+      if (oldBoards.some(board => board.data.shotIds.some(id => !scopeIds.has(id)))) fail('有故事板同时引用范围外的镜头，未替换。', 409);
+      const outdated = [...scope, ...oldBoards].find(entity => baseVersions[entity.id] !== entity.currentVersion);
+      if (outdated) fail(`${outdated.code} 已更新，请刷新后核对再替换。`, 409, { code: 'VERSION_CONFLICT', currentVersion: outdated.currentVersion });
+      const originals = scope.filter(shot => !kept.has(shot.id));
+      const affected = [...originals, ...oldBoards];
+
+      const affectedIds = new Set(affected.map(entity => entity.id));
+      const affectedMedia = new Set(affected.flatMap(entity => entity.media.map(media => media.id)));
+      const jobs = this.document.jobs.filter(job => job.projectId === projectId && (affectedIds.has(job.entityId)
+        || Object.keys(job.snapshot?.dependencyVersions || {}).some(id => affectedIds.has(id))
+        || (job.snapshot?.references || []).some(ref => affectedIds.has(ref.entityId) || affectedMedia.has(ref.mediaId))));
+      const isPassive = job => affectedIds.has(job.entityId) && job.kind === 'image' && job.status === 'awaiting_delivery' && !job.taskId;
+      if (jobs.some(job => !isPassive(job) && !['ready', 'failed', 'delivery_invalid', 'interrupted', 'cancelled'].includes(job.status))) fail('原镜头或故事板仍有未结束或状态不明的任务，未替换。', 409);
+      if (this.document.autoRuns.some(run => run.projectId === projectId && !['completed', 'cancelled'].includes(run.status) && run.items.some(item => affectedIds.has(item.entityId)))) fail('原镜头或故事板仍在自动队列中，未替换。', 409);
+
+      const at = now();
+      const create = (type, code, order, name, data) => {
+        const revision = { id: makeId('rev'), at, data: copy(data), name: name.trim(), code, order };
+        return { id: makeId(type === 'storyboard' ? 'board' : type), type, code, order, name: revision.name, data,
+          currentVersion: revision.id, versions: [revision], media: [], adoptedMediaIds: { image: null, video: null, audio: null }, adoptedMediaId: null };
+      };
+      const replacements = new Map(originals.filter(shot => byId.has(shot.id)).map(shot => {
+        const { name, data } = byId.get(shot.id);
+        if (data.episodeNumber !== episodeNumber) fail('替换镜头不能改变集数。');
+        validateShotData(project, data);
+        return [shot.id, create('shot', shot.code, shot.order, name, copy(data))];
+      }));
+      const newShots = [...replacements.values()];
+      const survivingShots = scope.filter(shot => !removed.has(shot.id)).map(shot => replacements.get(shot.id) || shot);
+      const survivingByCode = new Map(survivingShots.map(shot => [shot.code, shot]));
+      const claimed = new Set();
+      const groups = storyboards.map(spec => {
+        const members = spec.shotCodes.map(code => survivingByCode.get(code));
+        for (const member of members) {
+          if (!member || claimed.has(member.id)) fail('新故事板只能引用范围内的现行镜头，每个镜头只能入组一次。');
+          claimed.add(member.id);
+        }
+        if (members.some((shot, index) => index > 0 && shot.order <= members[index - 1].order)) fail('新故事板须按原镜号顺序组镜。');
+        return { spec, members };
+      }).sort((a, b) => a.members[0].order - b.members[0].order);
+      if (claimed.size !== survivingShots.length) fail('请为范围内的每个现行镜头指定故事板。');
+
+      const nextProject = { ...project, shots: project.shots.filter(shot => !removed.has(shot.id)).map(shot => replacements.get(shot.id) || shot),
+        storyboards: project.storyboards.filter(board => !affectedIds.has(board.id)) };
+      let boardCode = Math.max(0, ...nextProject.storyboards.map(board => Number(/^SB-(\d+)$/.exec(board.code)?.[1]) || 0));
+      let boardOrder = Math.max(-1, ...nextProject.storyboards.map(board => board.order));
+      const retainedBoardSlots = (removed.size || kept.size) && groups.length === oldBoards.length ? oldBoards.toSorted((a, b) => a.order - b.order) : [];
+      const newBoards = groups.map(({ spec, members }, index) => {
+        const data = { ...copy(spec.data), shotIds: members.map(shot => shot.id) };
+        validateStoryboardText(data);
+        const problem = storyboardProblem(nextProject, data.shotIds);
+        if (problem) fail(problem);
+        const slot = retainedBoardSlots[index];
+        const code = parent ? `${parent.code}.${index + 1}` : slot?.code ?? `SB-${++boardCode}`;
+        if (parent && nextProject.storyboards.some(item => item.code === code)) fail('分段编号已存在。', 409);
+        const board = create('storyboard', code, slot?.order ?? ++boardOrder, spec.name, data);
+        nextProject.storyboards.push(board);
+        return board;
+      });
+
+      const archive = { id: makeId('shotreplacement'), kind: 'replacement', at, episodeNumber, shots: originals, storyboards: oldBoards,
+        issues: project.issues.filter(issue => affectedIds.has(issue.entityId)) };
+      (project.shotMergeArchives ??= []).push(archive);
+      for (const job of jobs.filter(isPassive)) Object.assign(job, { status: 'interrupted', updatedAt: at, error: '原条目已归档，这份图片任务不再等待交付。' });
+      project.shots = nextProject.shots;
+      project.storyboards = retainedBoardSlots.length ? nextProject.storyboards.toSorted((a, b) => a.order - b.order) : nextProject.storyboards;
+      project.issues = project.issues.filter(issue => !affectedIds.has(issue.entityId));
+      project.summaryDuration = project.shots.reduce((sum, shot) => sum + shot.data.duration, 0);
+      project.updatedAt = at;
+      return { archiveId: archive.id, shots: newShots, storyboards: newBoards };
+    });
+  }
+
   createStoryboard(projectId, { name, shotIds }) {
     return this.change(() => {
       const project = this.project(projectId);
@@ -520,6 +781,27 @@ export class StudioStore {
       project.storyboards.push(board);
       project.updatedAt = now();
       return board;
+    });
+  }
+
+  deleteStoryboards(projectId, { boardIds, baseUpdatedAt } = {}) {
+    if (!Array.isArray(boardIds) || !boardIds.length || boardIds.some(id => typeof id !== 'string') || new Set(boardIds).size !== boardIds.length) fail('请选择要删除的故事板。');
+    return this.change(() => {
+      const project = this.project(projectId);
+      if (baseUpdatedAt !== project.updatedAt) fail('作品已有更新，请刷新后核对再删除。', 409, { code: 'VERSION_CONFLICT' });
+      const ids = new Set(boardIds);
+      const selected = project.storyboards.filter(board => ids.has(board.id));
+      if (selected.length !== ids.size) fail('所选故事板不全属于当前作品。', 409);
+      const images = selected.flatMap(board => board.media.map(media => ({ ...media, entityId: board.id })));
+      if (images.some(media => media.kind !== 'image')) fail('所选故事板含音频或视频，未删除。', 409);
+      const imageIds = new Set(images.map(media => media.id));
+      if (this.document.jobs.some(job => ids.has(job.entityId) || job.snapshot?.references?.some(ref => imageIds.has(ref.mediaId)))
+        || this.document.autoRuns.some(run => run.items.some(item => ids.has(item.entityId)))) fail('所选故事板或图片有关联任务，未删除。', 409);
+      if (Object.values(project.sourceAnnotations || {}).some(annotation => annotation.marks.some(mark => mark.comparisons?.some(comparison => imageIds.has(comparison.generatedMediaId) || imageIds.has(comparison.sourceMediaId))))) fail('所选图片仍用于本集打标比对，未删除。', 409);
+      project.storyboards = project.storyboards.filter(board => !ids.has(board.id));
+      project.issues = project.issues.filter(issue => !ids.has(issue.entityId));
+      project.updatedAt = now();
+      return { deletedStoryboards: selected.length, images };
     });
   }
 
@@ -599,30 +881,25 @@ export class StudioStore {
     if (patch.order !== undefined && (!Number.isInteger(patch.order) || patch.order < 0)) fail('排序必须是非负整数。');
     const nextData = { ...entity.data, ...copy(patch.data || {}) };
     if (entity.type === 'storyboard') {
+      if (JSON.stringify(nextData.shotSegments) !== JSON.stringify(entity.data.shotSegments)) fail('合并故事板的分段由原故事板确定。');
+      if (JSON.stringify(nextData.excludedShotIds) !== JSON.stringify(entity.data.excludedShotIds)) fail('合并故事板跳过的独立镜头在合并时确定。');
       const problem = storyboardProblem(this.project(projectId), nextData.shotIds, entity.id);
       if (problem) fail(problem);
-      if (Object.keys(nextData).some(key => !['shotIds', 'imageRequirements', 'videoRequirements', 'finalPrompt'].includes(key))) fail('故事板只保存镜头引用、额外生成要求与最终提示词；剧情请编辑原镜头。');
-      if (nextData.finalPrompt !== undefined && (typeof nextData.finalPrompt !== 'string' || nextData.finalPrompt.length > 150000)) fail('最终提示词必须是不超过 150000 字的文本。');
-      for (const key of ['imageRequirements', 'videoRequirements']) if (typeof nextData[key] !== 'string' || nextData[key].length > 20000) fail('额外生成要求必须是不超过 20000 字的文本。');
+      validateStoryboardText(nextData);
     }
-    if (entity.type === 'shot' && (!Number.isFinite(nextData.duration) || nextData.duration < 0)) fail('镜头时长必须是非负数。');
     if (entity.type === 'shot') {
       const project = this.project(projectId);
-      if (!project.episodes.includes(nextData.episodeNumber)) fail('请选择本作品已有的集数。');
+      validateShotData(project, nextData);
       if ((nextData.episodeNumber !== entity.data.episodeNumber || (patch.code !== undefined && patch.code !== entity.code)) && project.shots.some(shot => shot.id !== entity.id && shot.data.episodeNumber === nextData.episodeNumber && shot.code === (patch.code ?? entity.code))) fail('本集镜头编号重复。', 409);
-      if (nextData.episodeNumber !== entity.data.episodeNumber) {
-        const nextProject = { ...project, shots: project.shots.map(shot => shot.id === entity.id ? { ...shot, data: nextData } : shot) };
-        for (const board of project.storyboards.filter(board => board.data.shotIds.includes(entity.id))) {
+      const episodeChanged = nextData.episodeNumber !== entity.data.episodeNumber;
+      const affectedBoards = project.storyboards.filter(board => episodeChanged || board.data.shotSegments).filter(board => board.data.shotIds.includes(entity.id));
+      if (affectedBoards.length) {
+        const nextProject = { ...project, shots: project.shots.map(shot => shot.id === entity.id ? { ...shot, data: nextData, order: patch.order ?? shot.order } : shot) };
+        for (const board of affectedBoards) {
           const problem = storyboardProblem(nextProject, board.data.shotIds, board.id);
-          if (problem) fail(`无法更改集数：${problem}`, 409);
+          if (problem) fail(`${episodeChanged ? '无法更改集数' : '无法更新合并故事板镜头'}：${problem}`, 409);
         }
       }
-      for (const [field, type] of [['characterIds', 'character'], ['locationIds', 'location']]) {
-        if (!Array.isArray(nextData[field]) || nextData[field].some(value => !project.assets.some(asset => asset.id === value && asset.type === type))) fail(`${field} 含未知引用。`);
-      }
-      if (nextData.propIds !== undefined && (!Array.isArray(nextData.propIds) || nextData.propIds.some(id => !project.assets.some(asset => asset.id === id && asset.type === 'prop')))) fail('propIds 含未知引用。');
-      for (const field of ['action', 'shotSize', 'composition', 'camera', 'dialogue', 'mood', 'transition']) if (nextData[field] !== undefined && typeof nextData[field] !== 'string') fail(`${field} 必须是文本。`);
-      if (nextData.sceneId && !project.storyScenes.some(scene => scene.id === nextData.sceneId)) fail('未知剧情场引用。');
     }
       const current = entity;
       current.data = nextData;
@@ -723,6 +1000,24 @@ export class StudioStore {
     });
   }
 
+  detachImageMedia(projectId, { mediaIds, baseUpdatedAt } = {}) {
+    if (!Array.isArray(mediaIds) || !mediaIds.length || mediaIds.some(id => typeof id !== 'string' || !id)) fail('请明确指定要删除的图片媒体。');
+    return this.change(() => {
+      const project = this.project(projectId);
+      if (baseUpdatedAt !== project.updatedAt) fail('作品已有更新，请刷新后核对再删除。', 409);
+      const ids = new Set(mediaIds);
+      const owners = entities(project).filter(entity => entity.media.some(media => ids.has(media.id)));
+      const removed = owners.flatMap(entity => entity.media.filter(media => ids.has(media.id)));
+      if (removed.length !== ids.size || removed.some(media => media.kind !== 'image')) fail('只能删除本作品中已存在的图片媒体。', 409);
+      if (owners.some(entity => ids.has(entity.adoptedMediaIds.image) || ids.has(entity.adoptedMediaId))) fail('请先采用替换图，不能删除当前采用图片。', 409);
+      if (this.document.jobs.some(job => job.projectId === projectId && owners.some(entity => entity.id === job.entityId) && !['ready', 'failed', 'delivery_invalid', 'interrupted', 'cancelled'].includes(job.status))) fail('相关条目还有未结束或状态不明的任务，未删除。', 409);
+      for (const entity of owners) entity.media = entity.media.filter(media => !ids.has(media.id));
+      project.updatedAt = now();
+      // 与视频清理一致：仅解绑明确选中的候选，文件由调用方核对返回路径后删除。
+      return { removed };
+    });
+  }
+
   detachVideoMedia(projectId, { mediaIds, baseUpdatedAt } = {}) {
     if (!Array.isArray(mediaIds) || !mediaIds.length || mediaIds.some(id => typeof id !== 'string' || !id)) fail('请明确指定要删除的视频媒体。');
     return this.change(() => {
@@ -775,6 +1070,7 @@ export class StudioStore {
       const limit = normalizeConcurrency(this.document.settings?.videoConcurrency);
       const active = this.document.jobs.filter(item => item.kind === 'video' && ACTIVE_VIDEO_STATES.includes(item.status) && item.id !== job.id);
       if (active.length >= limit) fail(`已有 ${active.length} 个视频任务在运行（本机并发上限 ${limit}）；未创建第二个任务。`, 409, { code: 'ACTIVE_VIDEO_TASK', details: { jobId: active[0]?.id, projectId: active[0]?.projectId, status: active[0]?.status, limit } });
+      if (job.runningHubKeyId && active.filter(item => !item.runningHubKeyId || item.runningHubKeyId === job.runningHubKeyId).length >= VIDEO_CONCURRENCY_PER_KEY) fail('此 RunningHub Key 已有 3 个未结束任务，请等待空位或重新准备预览以使用其他 Key。', 409, { code: 'ACTIVE_VIDEO_TASK' });
     }
     if (job.id && this.document.jobs.some(item => item.id === job.id)) fail('任务 ID 已存在。', 409);
       const created = { ...copy(job), id: job.id || makeId('job'), status: job.status || 'prepared', createdAt: job.createdAt || now(), updatedAt: now(), outputs: copy(job.outputs || []), log: copy(job.log || []) };
@@ -800,12 +1096,12 @@ export class StudioStore {
     });
   }
 
-  getMedia(mediaId) {
+  getMedia(mediaId, { withContext = true } = {}) {
     this.read();
     for (const project of this.document.projects) {
       for (const entity of [...entities(project), ...mergedHistory(project)]) {
         const media = entity.media.find(item => item.id === mediaId);
-        if (media) return copy({ ...media, entity, project });
+        if (media) return copy(withContext ? { ...media, entity, project } : media);
       }
     }
     fail('媒体不存在。', 404);
